@@ -10,6 +10,19 @@
     "Root": "examples/hello-node",
     "Postgres": false,
     "Valkey": false,
-    "DeployedSHA": "bca7e02f1456ddd0289ea2b403b9780a7daa8ee5"
+    "DeployedSHA": "3fe8849e8237afd8c9c9783b34f207cfee11c103"
+  },
+  {
+    "Name": "e2e-test",
+    "Repo": "https://github.com/ashwaniarya/minirail",
+    "Branch": "cursor/vps-docker-caddy-rewrite-2d93",
+    "Type": "web",
+    "Port": 8080,
+    "Schedule": "",
+    "Replicas": 1,
+    "Root": ".",
+    "Postgres": false,
+    "Valkey": false,
+    "DeployedSHA": ""
   }
 ]

@@ -22,10 +22,10 @@
 {{range .Builds}}<tr><td>{{short (index .Annotations "paas/sha")}}</td><td>{{buildStatus .}}</td><td>{{.CreationTimestamp}}</td></tr>{{end}}
 </table>
 
-<h2>Pods</h2>
+<h2>Containers</h2>
 <table>
-<tr><th>Name</th><th>Phase</th><th>Restarts</th></tr>
-{{range .Pods}}<tr><td>{{.Name}}</td><td>{{.Phase}}</td><td>{{.Restarts}}</td></tr>{{end}}
+<tr><th>Name</th><th>Status</th><th>Restarts</th></tr>
+{{range .Containers}}<tr><td>{{.Name}}</td><td>{{.Status}}</td><td>{{.Restarts}}</td></tr>{{end}}
 </table>
 
 <h2>Logs</h2>
@@ -46,7 +46,7 @@ function showLogs(source) {
 </script>
 
 <h2>Auto-deploy</h2>
-<p>In GitHub: Settings → Webhooks → Add webhook. Payload URL <code>{{.WebhookURL}}</code>, content type <code>application/json</code>, secret = the <code>webhook_secret</code> Terraform output, event: push.</p>
+<p>In GitHub: Settings → Webhooks → Add webhook. Payload URL <code>{{.WebhookURL}}</code>, content type <code>application/json</code>, secret = <code>WEBHOOK_SECRET</code> from your <code>.env</code> file, event: push.</p>
 
 <h2>Delete</h2>
 <form method="post" action="/apps/{{.App.Name}}/delete" onsubmit="return confirm('Delete {{.App.Name}}? The database is kept.')">
