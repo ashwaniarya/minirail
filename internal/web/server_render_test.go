@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"minirail/internal/apps"
 	"minirail/internal/build"
@@ -19,7 +20,7 @@ func TestTemplateRendering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	
+
 	server := &Server{
 		Config: apps.Config{
 			Domain:        "test.com",
@@ -145,4 +146,45 @@ func TestTemplateRendering(t *testing.T) {
 			t.Error("Expected Deploy button in detail page")
 		}
 	})
+}
+
+func TestDetailBuildStatusRenders(t *testing.T) {
+	record := &build.BuildRecord{
+		AppName:   "hello",
+		SHA:       "abcdef1234567890",
+		Status:    build.StatusRunning,
+		StartedAt: time.Date(2026, 12, 7, 13, 17, 34, 0, time.UTC),
+		Log:       "cloning repository",
+	}
+	rec := httptest.NewRecorder()
+	render(rec, http.StatusOK, page("detail"), map[string]interface{}{
+		"App": apps.App{
+			Name:   "hello",
+			Type:   apps.Web,
+			Repo:   "https://github.com/example/app",
+			Branch: "main",
+			Root:   "examples/hello-node",
+		},
+		"Builds": []*build.BuildRecord{record},
+		"Containers": []docker.ContainerSnapshot{{
+			Name:     "minirail-hello-web",
+			Status:   "running",
+			Restarts: 0,
+		}},
+		"WebhookURL": "http://console.localhost/webhook/github",
+	})
+
+	body := rec.Body.String()
+	if strings.Contains(body, "render failed") {
+		t.Fatalf("detail render failed: %s", body)
+	}
+	if !strings.Contains(body, "abcdef1") {
+		t.Fatalf("commit not shown: %s", body)
+	}
+	if !strings.Contains(body, "running") {
+		t.Fatalf("status not shown: %s", body)
+	}
+	if !strings.Contains(body, "minirail-hello-web") {
+		t.Fatalf("container not shown: %s", body)
+	}
 }

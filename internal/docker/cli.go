@@ -105,6 +105,43 @@ func (c *CLI) RemoveContainer(ctx context.Context, containerID string) error {
 	return nil
 }
 
+// ContainerSnapshot is the dashboard view of one app container.
+type ContainerSnapshot struct {
+	Name     string
+	Status   string
+	Restarts int
+}
+
+// ListAppContainerSnapshots returns name, status, and restart count for an app.
+func (c *CLI) ListAppContainerSnapshots(ctx context.Context, appName string) ([]ContainerSnapshot, error) {
+	ids, err := c.ListAppContainers(ctx, appName)
+	if err != nil {
+		return nil, err
+	}
+
+	snapshots := make([]ContainerSnapshot, 0, len(ids))
+	for _, id := range ids {
+		cmd := exec.CommandContext(ctx, "docker", "inspect",
+			"--format", "{{.Name}}\t{{.State.Status}}\t{{.RestartCount}}", id)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("docker inspect: %w: %s", err, output)
+		}
+		parts := strings.Split(strings.TrimSpace(string(output)), "\t")
+		if len(parts) != 3 {
+			continue
+		}
+		restarts := 0
+		fmt.Sscanf(parts[2], "%d", &restarts)
+		snapshots = append(snapshots, ContainerSnapshot{
+			Name:     strings.TrimPrefix(parts[0], "/"),
+			Status:   parts[1],
+			Restarts: restarts,
+		})
+	}
+	return snapshots, nil
+}
+
 // ListAppContainers lists all containers for a specific app.
 func (c *CLI) ListAppContainers(ctx context.Context, appName string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "docker", "ps", "-a",

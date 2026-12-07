@@ -177,12 +177,18 @@ func (s *Server) detail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	builds := s.Builder.ListBuilds(name)
+	containers, err := s.DockerCLI.ListAppContainerSnapshots(r.Context(), name)
+	if err != nil {
+		log.Printf("list containers for %s: %v", name, err)
+		containers = nil
+	}
 
 	render(w, http.StatusOK, page("detail"), map[string]interface{}{
 		"App":        app,
 		"Env":        apps.FormatEnv(env),
 		"URL":        s.appURL(app),
 		"Builds":     builds,
+		"Containers": containers,
 		"WebhookURL": fmt.Sprintf("%s://%s/webhook/github", s.Config.Scheme, "console."+s.Config.Domain),
 	})
 }
@@ -246,18 +252,18 @@ func (s *Server) saveEnv(ctx context.Context, app apps.App) error {
 // deployHandler handles deploy requests by starting background deploy
 func (s *Server) deployHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	
+
 	app, err := s.Store.GetApp(name)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	
+
 	log.Printf("Deploy requested for %s", app.Name)
-	
+
 	// Start deploy in background (not bound to HTTP request context)
 	go s.deployBackground(app)
-	
+
 	// Return immediately
 	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
 }
@@ -266,9 +272,9 @@ func (s *Server) deployBackground(app apps.App) {
 	// Use background context with generous timeout
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	
+
 	log.Printf("Starting deploy for %s (repo: %s, branch: %s)", app.Name, app.Repo, app.Branch)
-	
+
 	// Resolve branch to SHA
 	resolveSHA := build.LsRemote(s.Config.GitHubToken)
 	sha, err := resolveSHA(ctx, app.Repo, app.Branch)
@@ -276,9 +282,9 @@ func (s *Server) deployBackground(app apps.App) {
 		log.Printf("Failed to resolve branch %s: %v", app.Branch, err)
 		return
 	}
-	
-	log.Printf("Resolved %s to SHA %s", app.Branch, sha[:7])
-	
+
+	log.Printf("Resolved %s to SHA %s", app.Branch, shortSHA(sha))
+
 	s.deployBackgroundWithSHA(app, sha)
 }
 
@@ -310,7 +316,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 
 			switch record.Status {
 			case build.StatusSucceeded:
-				log.Printf("Build succeeded for %s@%s, deploying...", app.Name, sha[:7])
+				log.Printf("Build succeeded for %s@%s, deploying...", app.Name, shortSHA(sha))
 				// Deploy the built image
 				if err := s.deployImage(ctx, app, record.ImageRef, sha); err != nil {
 					log.Printf("Deploy failed: %v", err)
@@ -319,7 +325,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 				}
 				return
 			case build.StatusFailed:
-				log.Printf("Build failed for %s@%s: %s", app.Name, sha[:7], record.Error)
+				log.Printf("Build failed for %s@%s: %s", app.Name, shortSHA(sha), record.Error)
 				return
 			}
 		}
@@ -328,7 +334,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 
 func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha string) error {
 	log.Printf("Deploying image %s for %s", imageRef, app.Name)
-	
+
 	env, err := s.Store.GetEnv(app.Name)
 	if err != nil {
 		return fmt.Errorf("get env: %w", err)
@@ -340,7 +346,7 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 	if err != nil {
 		return fmt.Errorf("create container: %w", err)
 	}
-	
+
 	log.Printf("Container created successfully")
 
 	// Update Caddy route for web apps using stable container name
@@ -405,6 +411,24 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+
+	if r.URL.Query().Get("source") == "build" {
+		builds := s.Builder.ListBuilds(name)
+		if len(builds) == 0 {
+			http.Error(w, "no builds yet", http.StatusNotFound)
+			return
+		}
+		latest := builds[0]
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "status: %s\nsha: %s\n", latest.Status, latest.SHA)
+		if latest.Error != "" {
+			fmt.Fprintf(w, "error: %s\n", latest.Error)
+		}
+		if latest.Log != "" {
+			fmt.Fprintf(w, "\n%s\n", latest.Log)
+		}
+		return
+	}
 
 	ctx := r.Context()
 	containers, err := s.DockerCLI.ListAppContainers(ctx, name)
@@ -490,7 +514,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		matched++
 
 		log.Printf("webhook: deploying %s from push to %s@%s", app.Name, branch, event.After[:7])
-		
+
 		// Start deploy in background
 		go s.deployBackgroundWithSHA(app, event.After)
 	}
@@ -524,6 +548,13 @@ func verifySignature(secret string, body []byte, header string) bool {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
 	return hmac.Equal(given, mac.Sum(nil))
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
 }
 
 func (s *Server) appURL(app apps.App) string {

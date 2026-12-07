@@ -12,11 +12,11 @@ builds-test/
 *.test
 start-test.sh
 
-# Build output
+# Build output (root only; internal/build is the Go package)
 minirail
 *.exe
-dist/
-build/
+/dist/
+/build/
 
 # Logs
 *.log

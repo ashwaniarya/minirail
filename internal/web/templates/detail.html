@@ -18,8 +18,8 @@
 
 <h2>Builds</h2>
 <table>
-<tr><th>Commit</th><th>Status</th><th>Started</th></tr>
-{{range .Builds}}<tr><td>{{short (index .Annotations "paas/sha")}}</td><td>{{buildStatus .}}</td><td>{{.CreationTimestamp}}</td></tr>{{end}}
+<tr><th>Commit</th><th>Status</th><th>Started</th><th>Error</th></tr>
+{{range .Builds}}<tr><td>{{short .SHA}}</td><td>{{.Status}}</td><td>{{.StartedAt.Format "15:04:05"}}</td><td>{{.Error}}</td></tr>{{end}}
 </table>
 
 <h2>Containers</h2>
@@ -33,15 +33,13 @@
 <button onclick="showLogs('runtime')">Runtime logs</button>
 <pre id="logs"></pre>
 <script>
-let logSource;
 function showLogs(source) {
-  if (logSource) logSource.close();
   const output = document.getElementById("logs");
-  output.textContent = "";
-  logSource = new EventSource("/apps/{{.App.Name}}/logs?source=" + source);
-  logSource.onmessage = (event) => { output.textContent += event.data + "\n"; output.scrollTop = output.scrollHeight; };
-  logSource.addEventListener("end", () => logSource.close());
-  logSource.onerror = () => logSource.close();
+  output.textContent = "loading...";
+  fetch("/apps/{{.App.Name}}/logs?source=" + source)
+    .then((response) => response.text())
+    .then((text) => { output.textContent = text; })
+    .catch((error) => { output.textContent = String(error); });
 }
 </script>
 

@@ -28,13 +28,18 @@ func TestAddRoute(t *testing.T) {
 	var capturedRoute map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/config/apps/http/servers/srv0/routes" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte("[]"))
+			return
+		}
 		if r.Method == "POST" && r.URL.Path == "/config/apps/http/servers/srv0/routes/-" {
 			routeAdded = true
 			json.NewDecoder(r.Body).Decode(&capturedRoute)
 			w.WriteHeader(http.StatusOK)
-		} else {
-			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
 
@@ -167,11 +172,9 @@ func TestRemoveRouteNotFound(t *testing.T) {
 }
 
 func TestUpdateRoute(t *testing.T) {
-	callCount := 0
+	postPath := ""
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callCount++
-
 		if r.Method == "GET" {
 			routes := []map[string]interface{}{
 				{"@id": "minirail-testapp"},
@@ -180,6 +183,7 @@ func TestUpdateRoute(t *testing.T) {
 		} else if r.Method == "DELETE" {
 			w.WriteHeader(http.StatusOK)
 		} else if r.Method == "POST" {
+			postPath = r.URL.Path
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -198,9 +202,8 @@ func TestUpdateRoute(t *testing.T) {
 		t.Fatalf("UpdateRoute: %v", err)
 	}
 
-	// Should make 3 calls: GET (for remove), DELETE, POST (for add)
-	if callCount != 3 {
-		t.Errorf("Expected 3 HTTP calls, got %d", callCount)
+	if postPath != "/config/apps/http/servers/srv0/routes/-" {
+		t.Errorf("route posted to %q, want the routes collection", postPath)
 	}
 }
 
@@ -305,6 +308,6 @@ func TestAddRouteErrorResponse(t *testing.T) {
 }
 
 func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || 
+	return len(s) >= len(substr) && (s == substr || len(substr) == 0 ||
 		(len(s) > 0 && (s[0:len(substr)] == substr || contains(s[1:], substr))))
 }

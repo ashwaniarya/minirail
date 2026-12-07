@@ -45,48 +45,43 @@ curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/new" \
   -d "type=web" \
   -d "port=8080" > /dev/null
 
-# Deploy (returns immediately, runs in background)
+# Deploy must return immediately. The build continues in the background.
 echo "✓ Deploying app..."
-curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy" > /dev/null
-
-# Wait for deploy (max 180s for slow clone + build)
-echo "  Waiting for container..."
-for i in {1..180}; do
-  if docker ps | grep -q "minirail-$APP_NAME-web"; then
-    echo "  Container created (${i}s)"
-    break
-  fi
-  sleep 1
-  if [ $i -eq 180 ]; then
-    echo "❌ Deploy timeout after 180s"
-    echo ""
-    echo "Debug: Check minirail logs for errors"
-    exit 1
-  fi
-done
-
-# Wait for container to be fully ready
-echo "  Waiting for container to be ready..."
-sleep 5
-
-# Test Caddy routing by container name (the real default mode)
-echo "✓ Testing Caddy routing (container name)..."
-RESPONSE=$(curl -sf -H "Host: $APP_NAME.localhost" http://localhost/)
-if ! echo "$RESPONSE" | grep -q "Hello from minirail"; then
-  echo "❌ Caddy routing not working"
-  echo "Response: $RESPONSE"
-  
-  # Debug info
-  echo ""
-  echo "Debug info:"
-  echo "Container status:"
-  docker ps | grep "$APP_NAME"
-  echo ""
-  echo "Caddy routes:"
-  curl -s http://localhost:2019/config/apps/http/servers/srv0/routes | jq '.[] | select(.["@id"] | contains("minirail"))' || true
+deploy_started=$(date +%s)
+deploy_code=$(curl -s -o /dev/null -w "%{http_code}" -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy")
+deploy_http_seconds=$(( $(date +%s) - deploy_started ))
+echo "  HTTP $deploy_code in ${deploy_http_seconds}s"
+if [ "$deploy_code" != "303" ] && [ "$deploy_code" != "200" ]; then
+  echo "❌ Deploy request failed (HTTP $deploy_code)"
   exit 1
 fi
-echo "  Caddy routing: OK"
+if [ "$deploy_http_seconds" -gt 10 ]; then
+  echo "❌ Deploy HTTP call blocked for ${deploy_http_seconds}s (must return immediately)"
+  exit 1
+fi
+
+wait_for_route() {
+  local label="$1"
+  local timeout_seconds="$2"
+  for i in $(seq 1 "$timeout_seconds"); do
+    if curl -sf -H "Host: $APP_NAME.localhost" http://localhost/ | grep -q "Hello from minirail"; then
+      echo "  $label ready (${i}s)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "❌ $label timed out after ${timeout_seconds}s"
+  echo "Container:"
+  docker ps -a | grep "$APP_NAME" || true
+  echo "Caddy routes:"
+  curl -s http://localhost:2019/config/apps/http/servers/srv0/routes | jq '.[] | select(.["@id"] | contains("minirail"))' || true
+  return 1
+}
+
+echo "  Waiting for Caddy route (slow clone allowed)..."
+wait_for_route "deploy" 240
+
+echo "✓ Caddy routing (container name): OK"
 
 # Test direct container access (verify container is healthy)
 echo "✓ Verifying container is healthy..."
@@ -95,23 +90,26 @@ if ! docker exec "$CONTAINER_NAME" wget -q -O- http://localhost:8080 | grep -q "
   echo "⚠️  Container not responding on :8080"
 fi
 
-# Redeploy test
+# Redeploy test. Same background path, so wait until the container id changes
+# and the route answers again. A slow clone can take well over 60s.
 echo "✓ Testing redeploy..."
-OLD_CONTAINER=$(docker ps | grep "minirail-$APP_NAME-web" | awk '{print $1}')
-curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy" > /dev/null &
-sleep 20
-NEW_CONTAINER=$(docker ps | grep "minirail-$APP_NAME-web" | awk '{print $1}')
-if [ "$OLD_CONTAINER" = "$NEW_CONTAINER" ]; then
-  echo "⚠️  Container not recreated (may still be deploying)"
-else
-  echo "  New container: OK"
-fi
-
-# Verify routing still works after redeploy
-echo "✓ Testing routing after redeploy..."
-sleep 2
-if ! curl -sf -H "Host: $APP_NAME.localhost" http://localhost/ | grep -q "Hello from minirail"; then
-  echo "❌ Routing broken after redeploy"
+OLD_CONTAINER=$(docker inspect -f '{{.Id}}' "minirail-$APP_NAME-web")
+redeploy_code=$(curl -s -o /dev/null -w "%{http_code}" -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy")
+echo "  HTTP $redeploy_code"
+replaced=0
+for i in $(seq 1 240); do
+  NEW_CONTAINER=$(docker inspect -f '{{.Id}}' "minirail-$APP_NAME-web" 2>/dev/null || true)
+  if [ -n "$NEW_CONTAINER" ] && [ "$NEW_CONTAINER" != "$OLD_CONTAINER" ]; then
+    if curl -sf -H "Host: $APP_NAME.localhost" http://localhost/ | grep -q "Hello from minirail"; then
+      echo "  New container ready (${i}s)"
+      replaced=1
+      break
+    fi
+  fi
+  sleep 1
+done
+if [ "$replaced" != "1" ]; then
+  echo "❌ Redeploy did not replace the container"
   exit 1
 fi
 
@@ -124,11 +122,15 @@ if docker ps | grep -q "minirail-$APP_NAME-web"; then
   exit 1
 fi
 
-# Verify route is removed (should get 404)
+# Verify the route is gone and the app is no longer served.
 echo "✓ Verifying route removed..."
-RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: $APP_NAME.localhost" http://localhost/)
-if [ "$RESPONSE" != "404" ]; then
-  echo "⚠️  Expected 404 after delete, got $RESPONSE"
+if curl -s http://localhost:2019/config/apps/http/servers/srv0/routes | grep -q "minirail-$APP_NAME"; then
+  echo "❌ Caddy route still present after delete"
+  exit 1
+fi
+if curl -s -H "Host: $APP_NAME.localhost" http://localhost/ | grep -q "Hello from minirail"; then
+  echo "❌ App still served after delete"
+  exit 1
 fi
 
 echo ""

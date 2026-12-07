@@ -69,9 +69,14 @@ echo "   Press Ctrl+C to stop minirail"
 echo "   Run: docker compose -f docker-compose.local.yml down"
 echo ""
 
-# Load env and run
+# Load env and run. A caller-set MINIRAIL_CLONE_DELAY wins over the file
+# so a slow-clone test does not require editing .env.local.
+cloneDelay="${MINIRAIL_CLONE_DELAY:-}"
 set -a
 source .env.local
 set +a
+if [ -n "$cloneDelay" ]; then
+    export MINIRAIL_CLONE_DELAY="$cloneDelay"
+fi
 
 ./minirail

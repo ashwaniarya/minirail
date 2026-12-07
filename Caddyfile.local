@@ -3,20 +3,14 @@
     auto_https off
 }
 
-# Console (must come before wildcard)
+# Console. Exact host only.
+# Do not add a terminal *.localhost site here. Caddy appends admin-API
+# routes after the file routes, so a catch-all would match app hosts first
+# and the per-app reverse_proxy would never run.
 http://console.localhost {
     reverse_proxy host.docker.internal:8080
 }
 
-# Dynamic app routes will be added here by minirail via admin API
-# Example: http://myapp.localhost -> minirail-myapp-web:8080
-
-# Fallback for unmapped subdomains
-http://*.localhost {
-    respond "No app found" 404
-}
-
-# Root fallback
 http://localhost {
     respond "minirail local" 200
 }

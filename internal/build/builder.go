@@ -28,25 +28,26 @@ const (
 
 // BuildRecord tracks a build attempt.
 type BuildRecord struct {
-	AppName   string
-	SHA       string
-	Status    BuildStatus
-	StartedAt time.Time
+	AppName    string
+	SHA        string
+	Status     BuildStatus
+	StartedAt  time.Time
 	FinishedAt time.Time
-	Error     string
-	ImageRef  string
+	Error      string
+	ImageRef   string
+	Log        string
 }
 
 // Builder handles building container images from git repositories.
 type Builder struct {
-	GitHubToken   string
-	Registry      string
-	RegistryUser  string
-	RegistryPass  string
-	BuildDir      string
-	
-	mu      sync.RWMutex
-	builds  map[string]*BuildRecord // key: appName-sha
+	GitHubToken  string
+	Registry     string
+	RegistryUser string
+	RegistryPass string
+	BuildDir     string
+
+	mu     sync.RWMutex
+	builds map[string]*BuildRecord // key: appName-sha
 }
 
 // NewBuilder creates a Docker-based builder.
@@ -86,10 +87,13 @@ func (b *Builder) TriggerBuild(ctx context.Context, app apps.App, sha string) er
 	b.builds[buildKey] = record
 	b.mu.Unlock()
 
-	// Build asynchronously
+	// Build on a background context. The HTTP request must not own this work:
+	// a real clone plus image build often takes longer than any request timeout.
 	go func() {
-		if err := b.executeBuild(context.Background(), app, sha, record); err != nil {
-			log.Printf("build %s@%s failed: %v", app.Name, sha[:7], err)
+		buildCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		if err := b.executeBuild(buildCtx, app, sha, record); err != nil {
+			log.Printf("build %s@%s failed: %v", app.Name, shortSHA(sha), err)
 		}
 	}()
 
@@ -164,7 +168,10 @@ func (b *Builder) executeBuild(ctx context.Context, app apps.App, sha string, re
 	}
 
 	// Build image
-	imageRef, err := b.buildImage(ctx, app, sha, workDir)
+	imageRef, buildLog, err := b.buildImage(ctx, app, sha, workDir)
+	b.mu.Lock()
+	record.Log = trimBuildLog(buildLog)
+	b.mu.Unlock()
 	if err != nil {
 		return b.markFailed(record, fmt.Errorf("build: %w", err))
 	}
@@ -174,11 +181,22 @@ func (b *Builder) executeBuild(ctx context.Context, app apps.App, sha string, re
 	record.Status = StatusSucceeded
 	b.mu.Unlock()
 
-	log.Printf("build %s@%s succeeded: %s", app.Name, sha[:7], imageRef)
+	log.Printf("build %s@%s succeeded: %s", app.Name, shortSHA(sha), imageRef)
 	return nil
 }
 
 func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir string) error {
+	if delay := cloneDelay(); delay > 0 {
+		log.Printf("clone delay %s before fetching %s (MINIRAIL_CLONE_DELAY)", delay, app.Name)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("clone delay: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
+
 	repoDir := filepath.Join(workDir, "repo")
 
 	cmd := exec.CommandContext(ctx, "git", "init", repoDir)
@@ -211,9 +229,9 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 	return nil
 }
 
-func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir string) (string, error) {
+func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir string) (string, string, error) {
 	contextDir := filepath.Join(workDir, "repo", app.Root)
-	
+
 	// For local mode (localhost:5000), don't use registry prefix to avoid conflicts with AirPlay etc.
 	// The image stays local and doesn't need push/pull
 	var imageTag string
@@ -227,28 +245,29 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 	// Check for Dockerfile
 	dockerfilePath := filepath.Join(contextDir, "Dockerfile")
 	if _, err := os.Stat(dockerfilePath); os.IsNotExist(err) {
-		return "", fmt.Errorf("no Dockerfile found in %s (Railpack auto-detect not yet implemented)", app.Root)
+		return "", "", fmt.Errorf("no Dockerfile found in %s (Railpack auto-detect not yet implemented)", app.Root)
 	}
 
 	// Build image using Docker CLI
 	log.Printf("Building image %s from %s", imageTag, contextDir)
+	var buildOutput bytes.Buffer
 	cmd := exec.CommandContext(ctx, "docker", "build",
 		"-t", imageTag,
 		"-f", dockerfilePath,
 		contextDir,
 	)
 
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = io.MultiWriter(os.Stdout, &buildOutput)
+	cmd.Stderr = io.MultiWriter(os.Stderr, &buildOutput)
 
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("docker build: %w", err)
+		return "", buildOutput.String(), fmt.Errorf("docker build: %w", err)
 	}
 
 	// Push to registry only if not local mode
 	if useRegistry {
 		log.Printf("Pushing image to registry %s", b.Registry)
-		
+
 		// Login to registry
 		if b.RegistryUser != "" && b.RegistryPass != "" {
 			loginCmd := exec.CommandContext(ctx, "docker", "login",
@@ -258,24 +277,46 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 			)
 			loginCmd.Stdin = bytes.NewReader([]byte(b.RegistryPass))
 			if output, err := loginCmd.CombinedOutput(); err != nil {
-				return "", fmt.Errorf("docker login: %w: %s", err, output)
+				return "", buildOutput.String(), fmt.Errorf("docker login: %w: %s", err, output)
 			}
 		}
 
 		pushCmd := exec.CommandContext(ctx, "docker", "push", imageTag)
-		pushCmd.Stdout = os.Stdout
-		pushCmd.Stderr = os.Stderr
+		pushCmd.Stdout = io.MultiWriter(os.Stdout, &buildOutput)
+		pushCmd.Stderr = io.MultiWriter(os.Stderr, &buildOutput)
 
 		if err := pushCmd.Run(); err != nil {
-			return "", fmt.Errorf("docker push: %w", err)
+			return "", buildOutput.String(), fmt.Errorf("docker push: %w", err)
 		}
-		
+
 		log.Printf("Image pushed successfully")
 	} else {
 		log.Printf("Local mode: skipping registry push (image stays local)")
 	}
 
-	return imageTag, nil
+	return imageTag, buildOutput.String(), nil
+}
+
+// cloneDelay is a test hook. MINIRAIL_CLONE_DELAY (Go duration, such as 70s)
+// pauses before git fetch so a slow clone can be reproduced on a fast network.
+func cloneDelay() time.Duration {
+	raw := os.Getenv("MINIRAIL_CLONE_DELAY")
+	if raw == "" {
+		return 0
+	}
+	delay, err := time.ParseDuration(raw)
+	if err != nil || delay < 0 {
+		return 0
+	}
+	return delay
+}
+
+func trimBuildLog(logText string) string {
+	const maxBuildLogBytes = 8000
+	if len(logText) <= maxBuildLogBytes {
+		return logText
+	}
+	return logText[len(logText)-maxBuildLogBytes:]
 }
 
 func (b *Builder) markFailed(record *BuildRecord, err error) error {
@@ -291,6 +332,13 @@ func (b *Builder) markFailed(record *BuildRecord, err error) error {
 
 func buildKey(appName, sha string) string {
 	return fmt.Sprintf("%s-%s", appName, sha)
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
 }
 
 // CreateTarArchive creates a tar archive from a directory.
@@ -345,13 +393,13 @@ func CreateTarArchive(srcDir string) (io.Reader, error) {
 func LsRemote(githubToken string) func(ctx context.Context, repo, branch string) (string, error) {
 	return func(ctx context.Context, repo, branch string) (string, error) {
 		credHelper := fmt.Sprintf("!f() { echo username=x-access-token; echo password=%s; }; f", githubToken)
-		
+
 		cmd := exec.CommandContext(ctx, "git",
 			"-c", fmt.Sprintf("credential.helper=%s", credHelper),
 			"ls-remote", repo, branch,
 		)
 
-		output, err := cmd.CombinedOutput();
+		output, err := cmd.CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("git ls-remote: %w: %s", err, output)
 		}

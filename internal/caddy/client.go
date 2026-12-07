@@ -47,7 +47,8 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 	host := apps.Host(app.Name, domain)
 
 	route := map[string]interface{}{
-		"@id": fmt.Sprintf("minirail-%s", app.Name),
+		"@id":      fmt.Sprintf("minirail-%s", app.Name),
+		"terminal": true,
 		"match": []map[string]interface{}{
 			{
 				"host": []string{host},
@@ -76,6 +77,13 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 	data, err := json.Marshal(route)
 	if err != nil {
 		return fmt.Errorf("marshal route: %w", err)
+	}
+
+	// Replace any previous route for this app, then append.
+	// Caddy 2 serves routes in order and appends admin-API routes after
+	// the Caddyfile. The file must not contain a terminal catch-all host.
+	if err := c.RemoveRoute(ctx, app.Name); err != nil {
+		return fmt.Errorf("replace route: %w", err)
 	}
 
 	url := fmt.Sprintf("%s%s/-", c.BaseURL, ConfigPath)
