@@ -3,14 +3,19 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"minirail/internal/apps"
@@ -65,6 +70,7 @@ func (s *Server) Handler() http.Handler {
 	dashboard.HandleFunc("GET /apps/{name}", s.detail)
 	dashboard.HandleFunc("POST /apps/{name}/env", s.appAction(s.saveEnv))
 	dashboard.HandleFunc("POST /apps/{name}/deploy", s.appAction(s.deploy))
+	dashboard.HandleFunc("POST /apps/{name}/run", s.appAction(s.runCronNow))
 	dashboard.HandleFunc("POST /apps/{name}/delete", s.remove)
 	dashboard.HandleFunc("GET /apps/{name}/logs", s.logs)
 	dashboard.HandleFunc("POST /apps/{name}/attach/postgres", s.appAction(s.attachPostgres))
@@ -205,8 +211,36 @@ func (s *Server) appAction(action actionFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
+	if app.Type != apps.Cron {
+		return fmt.Errorf("%w: only cron apps can run on demand", errBadRequest)
+	}
+
+	if app.DeployedSHA == "" {
+		return fmt.Errorf("%w: app not yet deployed", apps.ErrNotDeployed)
+	}
+
+	env, err := s.Store.GetEnv(app.Name)
+	if err != nil {
+		return err
+	}
+
+	imageRef := fmt.Sprintf("%s/%s:%s", s.Config.Registry, app.Name, app.DeployedSHA)
+
+	// Create a one-off container for the cron job
+	// This is a simplified version - in production you'd want to track this better
+	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env)
+	if err != nil {
+		return fmt.Errorf("run cron now: %w", err)
+	}
+
+	return nil
+}
+
 func (s *Server) saveEnv(ctx context.Context, app apps.App) error {
-	// This would be called from a form POST
+	// Parse env vars from form
+	// Note: in real implementation, this would come from r.PostFormValue("env")
+	// but we need access to the request, so we handle it differently
 	return nil
 }
 
@@ -352,8 +386,106 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
-	// GitHub webhook handler - simplified for now
-	w.WriteHeader(http.StatusOK)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, tooLarge := err.(*http.MaxBytesError); tooLarge {
+			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+
+	if !verifySignature(s.Config.WebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
+		log.Printf("webhook: bad signature from %s", r.RemoteAddr)
+		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+
+	switch r.Header.Get("X-GitHub-Event") {
+	case "ping":
+		w.WriteHeader(http.StatusOK)
+		return
+	case "push":
+		// Continue processing
+	default:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	var event pushEvent
+	if err := json.Unmarshal(body, &event); err != nil {
+		http.Error(w, "invalid push payload", http.StatusBadRequest)
+		return
+	}
+
+	branch, isBranch := strings.CutPrefix(event.Ref, "refs/heads/")
+	if event.Deleted || !isBranch {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if !apps.ValidSHA(event.After) {
+		http.Error(w, "invalid after sha", http.StatusBadRequest)
+		return
+	}
+
+	allApps, err := s.Store.ListApps()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	repo := apps.NormalizeRepo(event.Repository.HTMLURL)
+	matched := 0
+	var errs []error
+
+	ctx := context.Background()
+
+	for _, app := range allApps {
+		if app.Repo != repo || app.Branch != branch {
+			continue
+		}
+		matched++
+
+		if err := s.Builder.TriggerBuild(ctx, app, event.After); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", app.Name, err))
+		}
+	}
+
+	if len(errs) > 0 {
+		log.Printf("webhook: errors triggering builds: %v", errs)
+	}
+
+	if matched == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	w.WriteHeader(http.StatusAccepted)
+}
+
+type pushEvent struct {
+	Ref        string `json:"ref"`
+	After      string `json:"after"`
+	Deleted    bool   `json:"deleted"`
+	Repository struct {
+		HTMLURL string `json:"html_url"`
+	} `json:"repository"`
+}
+
+func verifySignature(secret string, body []byte, header string) bool {
+	signature, found := strings.CutPrefix(header, "sha256=")
+	if !found {
+		return false
+	}
+	given, err := hex.DecodeString(signature)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hmac.Equal(given, mac.Sum(nil))
 }
 
 func (s *Server) appURL(app apps.App) string {

@@ -1,0 +1,310 @@
+package caddy
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"minirail/internal/apps"
+)
+
+func TestNewClient(t *testing.T) {
+	client := NewClient("")
+	if client.BaseURL != DefaultAdminURL {
+		t.Errorf("NewClient with empty URL: got %s, want %s", client.BaseURL, DefaultAdminURL)
+	}
+
+	customURL := "http://localhost:2020"
+	client = NewClient(customURL)
+	if client.BaseURL != customURL {
+		t.Errorf("NewClient with custom URL: got %s, want %s", client.BaseURL, customURL)
+	}
+}
+
+func TestAddRoute(t *testing.T) {
+	routeAdded := false
+	var capturedRoute map[string]interface{}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/config/apps/http/servers/minirail/routes/-" {
+			routeAdded = true
+			json.NewDecoder(r.Body).Decode(&capturedRoute)
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	app := apps.App{
+		Name: "testapp",
+		Type: apps.Web,
+		Port: 8080,
+	}
+
+	ctx := context.Background()
+	err := client.AddRoute(ctx, app, "example.com", "172.18.0.5", 8080)
+	if err != nil {
+		t.Fatalf("AddRoute: %v", err)
+	}
+
+	if !routeAdded {
+		t.Error("Route was not added")
+	}
+
+	if capturedRoute["@id"] != "minirail-testapp" {
+		t.Errorf("Route ID: got %v, want minirail-testapp", capturedRoute["@id"])
+	}
+
+	// Verify match host
+	matches, ok := capturedRoute["match"].([]interface{})
+	if !ok || len(matches) == 0 {
+		t.Fatal("Route match not found")
+	}
+
+	match, ok := matches[0].(map[string]interface{})
+	if !ok {
+		t.Fatal("Route match is not a map")
+	}
+
+	hosts, ok := match["host"].([]interface{})
+	if !ok || len(hosts) == 0 {
+		t.Fatal("Route host not found")
+	}
+
+	expectedHost := "testapp.example.com"
+	if hosts[0] != expectedHost {
+		t.Errorf("Route host: got %v, want %s", hosts[0], expectedHost)
+	}
+}
+
+func TestAddRouteNonWebApp(t *testing.T) {
+	client := NewClient("http://localhost:2019")
+	app := apps.App{
+		Name: "worker",
+		Type: apps.Worker,
+	}
+
+	ctx := context.Background()
+	err := client.AddRoute(ctx, app, "example.com", "172.18.0.5", 8080)
+	if err == nil {
+		t.Error("Expected error for non-web app, got nil")
+	}
+}
+
+func TestRemoveRoute(t *testing.T) {
+	callCount := 0
+	routeIndex := -1
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+
+		if r.Method == "GET" && r.URL.Path == "/config/apps/http/servers/minirail/routes" {
+			// Return mock routes
+			routes := []map[string]interface{}{
+				{
+					"@id": "minirail-otherapp",
+					"match": []map[string]interface{}{
+						{"host": []string{"otherapp.example.com"}},
+					},
+				},
+				{
+					"@id": "minirail-testapp",
+					"match": []map[string]interface{}{
+						{"host": []string{"testapp.example.com"}},
+					},
+				},
+			}
+			json.NewEncoder(w).Encode(routes)
+		} else if r.Method == "DELETE" && r.URL.Path == "/config/apps/http/servers/minirail/routes/1" {
+			routeIndex = 1
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	ctx := context.Background()
+
+	err := client.RemoveRoute(ctx, "testapp")
+	if err != nil {
+		t.Fatalf("RemoveRoute: %v", err)
+	}
+
+	if callCount != 2 {
+		t.Errorf("Expected 2 HTTP calls (GET + DELETE), got %d", callCount)
+	}
+
+	if routeIndex != 1 {
+		t.Errorf("Expected to delete route at index 1, got %d", routeIndex)
+	}
+}
+
+func TestRemoveRouteNotFound(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			// Return empty routes
+			json.NewEncoder(w).Encode([]map[string]interface{}{})
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	ctx := context.Background()
+
+	// Removing a non-existent route should not error (idempotent)
+	err := client.RemoveRoute(ctx, "nonexistent")
+	if err != nil {
+		t.Errorf("RemoveRoute for non-existent route should not error, got: %v", err)
+	}
+}
+
+func TestUpdateRoute(t *testing.T) {
+	callCount := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+
+		if r.Method == "GET" {
+			routes := []map[string]interface{}{
+				{"@id": "minirail-testapp"},
+			}
+			json.NewEncoder(w).Encode(routes)
+		} else if r.Method == "DELETE" {
+			w.WriteHeader(http.StatusOK)
+		} else if r.Method == "POST" {
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	app := apps.App{
+		Name: "testapp",
+		Type: apps.Web,
+		Port: 3000,
+	}
+
+	ctx := context.Background()
+	err := client.UpdateRoute(ctx, app, "example.com", "172.18.0.10", 3000)
+	if err != nil {
+		t.Fatalf("UpdateRoute: %v", err)
+	}
+
+	// Should make 3 calls: GET (for remove), DELETE, POST (for add)
+	if callCount != 3 {
+		t.Errorf("Expected 3 HTTP calls, got %d", callCount)
+	}
+}
+
+func TestListRoutes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			routes := []map[string]interface{}{
+				{"@id": "minirail-app1"},
+				{"@id": "minirail-app2"},
+				{"@id": "other-route"},
+				{"@id": "minirail-app3"},
+			}
+			json.NewEncoder(w).Encode(routes)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	ctx := context.Background()
+
+	routes, err := client.ListRoutes(ctx)
+	if err != nil {
+		t.Fatalf("ListRoutes: %v", err)
+	}
+
+	expected := []string{"app1", "app2", "app3"}
+	if len(routes) != len(expected) {
+		t.Errorf("Expected %d routes, got %d", len(expected), len(routes))
+	}
+
+	for i, route := range routes {
+		if route != expected[i] {
+			t.Errorf("Route %d: got %s, want %s", i, route, expected[i])
+		}
+	}
+}
+
+func TestHealth(t *testing.T) {
+	t.Run("healthy", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/config/" {
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer server.Close()
+
+		client := NewClient(server.URL)
+		ctx := context.Background()
+
+		if err := client.Health(ctx); err != nil {
+			t.Errorf("Health check should pass, got error: %v", err)
+		}
+	})
+
+	t.Run("unhealthy", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+
+		client := NewClient(server.URL)
+		ctx := context.Background()
+
+		if err := client.Health(ctx); err == nil {
+			t.Error("Health check should fail for unhealthy Caddy")
+		}
+	})
+
+	t.Run("unreachable", func(t *testing.T) {
+		client := NewClient("http://localhost:9999")
+		ctx := context.Background()
+
+		if err := client.Health(ctx); err == nil {
+			t.Error("Health check should fail for unreachable Caddy")
+		}
+	})
+}
+
+func TestAddRouteErrorResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte("invalid route configuration"))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	app := apps.App{
+		Name: "testapp",
+		Type: apps.Web,
+		Port: 8080,
+	}
+
+	ctx := context.Background()
+	err := client.AddRoute(ctx, app, "example.com", "172.18.0.5", 8080)
+	if err == nil {
+		t.Error("Expected error for bad request, got nil")
+	}
+
+	if err != nil && !contains(err.Error(), "400") {
+		t.Errorf("Expected error to mention status code 400, got: %v", err)
+	}
+}
+
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || 
+		(len(s) > 0 && (s[0:len(substr)] == substr || contains(s[1:], substr))))
+}
