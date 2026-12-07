@@ -1,21 +1,22 @@
 {
     admin :2019
     auto_https off
-    local_certs
 }
 
-# Console
-console.localhost {
+# Console (must come before wildcard)
+http://console.localhost {
     reverse_proxy host.docker.internal:8080
 }
 
-# Apps will be added dynamically by minirail
-# Example: app.localhost -> container IP
+# Dynamic app routes will be added here by minirail via admin API
+# Example: http://myapp.localhost -> minirail-myapp-web:8080
 
-*.localhost {
-    reverse_proxy host.docker.internal:8080
+# Fallback for unmapped subdomains
+http://*.localhost {
+    respond "No app found" 404
 }
 
-:80 {
-    respond "minirail local - no app mapped" 404
+# Root fallback
+http://localhost {
+    respond "minirail local" 200
 }

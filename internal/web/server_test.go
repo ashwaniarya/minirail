@@ -213,36 +213,92 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestParseAppForm(t *testing.T) {
-	req := httptest.NewRequest("POST", "/apps/new", strings.NewReader(
-		"name=testapp&repo=https://github.com/owner/repo&branch=main&type=web",
-	))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.ParseForm()
-
-	app := parseAppForm(req)
-
-	if app.Name != "testapp" {
-		t.Errorf("Name: got %s, want testapp", app.Name)
+	tests := []struct {
+		name     string
+		formData string
+		wantApp  apps.App
+	}{
+		{
+			name:     "default port and root",
+			formData: "name=testapp&repo=https://github.com/owner/repo&branch=main&type=web",
+			wantApp: apps.App{
+				Name:     "testapp",
+				Repo:     "https://github.com/owner/repo",
+				Branch:   "main",
+				Type:     apps.Web,
+				Port:     8080,
+				Root:     ".",
+				Replicas: 1,
+			},
+		},
+		{
+			name:     "custom port and root",
+			formData: "name=myapp&repo=https://github.com/user/repo&branch=dev&type=web&port=3000&root=backend",
+			wantApp: apps.App{
+				Name:     "myapp",
+				Repo:     "https://github.com/user/repo",
+				Branch:   "dev",
+				Type:     apps.Web,
+				Port:     3000,
+				Root:     "backend",
+				Replicas: 1,
+			},
+		},
+		{
+			name:     "nested root path",
+			formData: "name=api&repo=https://github.com/org/monorepo&branch=main&type=web&port=5000&root=services/api/v1",
+			wantApp: apps.App{
+				Name:     "api",
+				Repo:     "https://github.com/org/monorepo",
+				Branch:   "main",
+				Type:     apps.Web,
+				Port:     5000,
+				Root:     "services/api/v1",
+				Replicas: 1,
+			},
+		},
+		{
+			name:     "invalid port falls back to default",
+			formData: "name=app2&repo=https://github.com/u/r&branch=main&type=worker&port=invalid&root=src",
+			wantApp: apps.App{
+				Name:     "app2",
+				Repo:     "https://github.com/u/r",
+				Branch:   "main",
+				Type:     apps.Worker,
+				Port:     8080,
+				Root:     "src",
+				Replicas: 1,
+			},
+		},
 	}
 
-	if app.Repo != "https://github.com/owner/repo" {
-		t.Errorf("Repo: got %s", app.Repo)
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/apps/new", strings.NewReader(tt.formData))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.ParseForm()
 
-	if app.Branch != "main" {
-		t.Errorf("Branch: got %s, want main", app.Branch)
-	}
+			got := parseAppForm(req)
 
-	if app.Type != apps.Web {
-		t.Errorf("Type: got %s, want %s", app.Type, apps.Web)
-	}
-
-	if app.Port != 8080 {
-		t.Errorf("Port: got %d, want 8080 (default)", app.Port)
-	}
-
-	if app.Root != "." {
-		t.Errorf("Root: got %s, want . (default)", app.Root)
+			if got.Name != tt.wantApp.Name {
+				t.Errorf("Name = %q, want %q", got.Name, tt.wantApp.Name)
+			}
+			if got.Repo != tt.wantApp.Repo {
+				t.Errorf("Repo = %q, want %q", got.Repo, tt.wantApp.Repo)
+			}
+			if got.Branch != tt.wantApp.Branch {
+				t.Errorf("Branch = %q, want %q", got.Branch, tt.wantApp.Branch)
+			}
+			if got.Type != tt.wantApp.Type {
+				t.Errorf("Type = %q, want %q", got.Type, tt.wantApp.Type)
+			}
+			if got.Port != tt.wantApp.Port {
+				t.Errorf("Port = %d, want %d", got.Port, tt.wantApp.Port)
+			}
+			if got.Root != tt.wantApp.Root {
+				t.Errorf("Root = %q, want %q", got.Root, tt.wantApp.Root)
+			}
+		})
 	}
 }
 

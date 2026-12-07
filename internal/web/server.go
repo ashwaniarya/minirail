@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -516,13 +517,25 @@ func fail(w http.ResponseWriter, err error) {
 }
 
 func parseAppForm(r *http.Request) apps.App {
+	port := 8080 // Default
+	if portStr := r.FormValue("port"); portStr != "" {
+		if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
+			port = p
+		}
+	}
+
+	root := r.FormValue("root")
+	if root == "" {
+		root = "."
+	}
+
 	return apps.App{
 		Name:     r.FormValue("name"),
 		Repo:     apps.NormalizeRepo(r.FormValue("repo")),
 		Branch:   r.FormValue("branch"),
 		Type:     apps.Type(r.FormValue("type")),
-		Port:     8080, // Default
-		Root:     ".",
+		Port:     port,
+		Root:     root,
 		Replicas: 1,
 	}
 }
