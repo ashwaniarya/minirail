@@ -60,7 +60,10 @@ func run() error {
 	}
 
 	// Initialize builder
-	buildDir := "/var/lib/minirail/builds"
+	buildDir := os.Getenv("BUILD_DIR")
+	if buildDir == "" {
+		buildDir = "/var/lib/minirail/builds"
+	}
 	builder, err := build.NewBuilder(
 		config.GitHubToken,
 		config.Registry,
