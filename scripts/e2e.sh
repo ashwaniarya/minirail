@@ -4,9 +4,38 @@
 
 set -e
 
-MINIRAIL_URL="${MINIRAIL_URL:-http://localhost:8080}"
+# MINIRAIL_PORT is the same setting run-local.sh writes into .env.local.
+# A value already exported by the caller wins over the file.
+caller_minirail_url="${MINIRAIL_URL-}"
+caller_minirail_port="${MINIRAIL_PORT-}"
+caller_caddy_http_port="${CADDY_HTTP_PORT-}"
+caller_caddy_admin_port="${CADDY_ADMIN_PORT-}"
+caller_admin_password="${ADMIN_PASSWORD-}"
+if [ -f .env.local ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source .env.local
+    set +a
+fi
+[ -n "$caller_minirail_port" ] && MINIRAIL_PORT="$caller_minirail_port"
+[ -n "$caller_caddy_http_port" ] && CADDY_HTTP_PORT="$caller_caddy_http_port"
+[ -n "$caller_caddy_admin_port" ] && CADDY_ADMIN_PORT="$caller_caddy_admin_port"
+[ -n "$caller_admin_password" ] && ADMIN_PASSWORD="$caller_admin_password"
+if [ -z "${MINIRAIL_PORT:-}" ] && [ -n "${ADDR:-}" ]; then
+    MINIRAIL_PORT="${ADDR#:}"
+fi
+MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-80}"
+CADDY_ADMIN_PORT="${CADDY_ADMIN_PORT:-2019}"
+if [ -n "$caller_minirail_url" ]; then
+    MINIRAIL_URL="$caller_minirail_url"
+else
+    MINIRAIL_URL="http://localhost:${MINIRAIL_PORT}"
+fi
+CADDY_URL="http://localhost:${CADDY_HTTP_PORT}"
+CADDY_ADMIN_URL="http://localhost:${CADDY_ADMIN_PORT}"
 ADMIN_USER="${ADMIN_USER:-admin}"
-ADMIN_PASS="${ADMIN_PASS:-admin}"
+ADMIN_PASS="${ADMIN_PASS:-${ADMIN_PASSWORD:-admin}}"
 APP_NAME="${APP_NAME:-e2e-test}"
 APP_REPO="${APP_REPO:-https://github.com/ashwaniarya/minirail}"
 # Default to PR branch which has examples/hello-node
@@ -30,7 +59,7 @@ fi
 
 # Check console.localhost loads
 echo "✓ Testing console.localhost..."
-if ! curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -H "Host: console.localhost" http://localhost/ | grep -q "Apps"; then
+if ! curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -H "Host: console.localhost" "${CADDY_URL}/" | grep -q "Apps"; then
   echo "❌ console.localhost not working"
   exit 1
 fi
@@ -64,7 +93,7 @@ wait_for_route() {
   local label="$1"
   local timeout_seconds="$2"
   for i in $(seq 1 "$timeout_seconds"); do
-    if curl -sf -H "Host: $APP_NAME.localhost" http://localhost/ | grep -q "Hello from minirail"; then
+    if curl -sf -H "Host: $APP_NAME.localhost" "${CADDY_URL}/" | grep -q "Hello from minirail"; then
       echo "  $label ready (${i}s)"
       return 0
     fi
@@ -74,7 +103,7 @@ wait_for_route() {
   echo "Container:"
   docker ps -a | grep "$APP_NAME" || true
   echo "Caddy routes:"
-  curl -s http://localhost:2019/config/apps/http/servers/srv0/routes | jq '.[] | select(.["@id"] | contains("minirail"))' || true
+  curl -s "${CADDY_ADMIN_URL}/config/apps/http/servers/srv0/routes" | jq '.[] | select(.["@id"] | contains("minirail"))' || true
   return 1
 }
 
@@ -100,7 +129,7 @@ replaced=0
 for i in $(seq 1 240); do
   NEW_CONTAINER=$(docker inspect -f '{{.Id}}' "minirail-$APP_NAME-web" 2>/dev/null || true)
   if [ -n "$NEW_CONTAINER" ] && [ "$NEW_CONTAINER" != "$OLD_CONTAINER" ]; then
-    if curl -sf -H "Host: $APP_NAME.localhost" http://localhost/ | grep -q "Hello from minirail"; then
+    if curl -sf -H "Host: $APP_NAME.localhost" "${CADDY_URL}/" | grep -q "Hello from minirail"; then
       echo "  New container ready (${i}s)"
       replaced=1
       break
@@ -124,11 +153,11 @@ fi
 
 # Verify the route is gone and the catch-all answers instead.
 echo "✓ Verifying route removed..."
-if curl -s http://localhost:2019/config/apps/http/servers/srv0/routes | grep -q "minirail-$APP_NAME"; then
+if curl -s "${CADDY_ADMIN_URL}/config/apps/http/servers/srv0/routes" | grep -q "minirail-$APP_NAME"; then
   echo "❌ Caddy route still present after delete"
   exit 1
 fi
-delete_body=$(curl -s -H "Host: $APP_NAME.localhost" http://localhost/)
+delete_body=$(curl -s -H "Host: $APP_NAME.localhost" "${CADDY_URL}/")
 if echo "$delete_body" | grep -q "Hello from minirail"; then
   echo "❌ App still served after delete"
   exit 1

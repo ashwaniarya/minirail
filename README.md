@@ -81,11 +81,30 @@ cd minirail
 # http://hello.localhost
 ```
 
-The script creates `.env.local` with defaults and starts everything via Docker Compose. Apps get `*.localhost` domains (works in Chrome, Firefox, curl).
+The script creates `.env.local` and starts Postgres, Caddy, and the minirail console. Apps are served at `*.localhost` (Chrome, Firefox, and curl).
+
+`MINIRAIL_PORT` is the console port. The script writes it to `.env.local` (`ADDR`), gives it to Caddy as the `console.localhost` upstream, and `scripts/e2e.sh` reads the same value. You do not set `ADDR` or `MINIRAIL_URL` yourself.
+
+Before it starts anything, the script checks that these host ports are free. If one is taken, it stops and names the variable to change:
+
+| Port | Variable | Default |
+|------|----------|---------|
+| minirail console | `MINIRAIL_PORT` | 8080 |
+| Postgres | `POSTGRES_PORT` | 54320 |
+| Caddy HTTP | `CADDY_HTTP_PORT` | 80 |
+| Caddy admin | `CADDY_ADMIN_PORT` | 2019 |
+
+Cursor on a Mac often already listens on `127.0.0.1:8080` and `127.0.0.1:54320`. Move both:
+
+```bash
+MINIRAIL_PORT=8099 POSTGRES_PORT=54329 ./run-local.sh
+```
+
+Then, in another terminal, `bash scripts/e2e.sh`. It uses the ports just written to `.env.local`.
 
 **Stop:**
 ```bash
-docker-compose -f docker-compose.local.yml down
+docker compose -f docker-compose.local.yml down
 ```
 
 ## Deploy on a VPS
