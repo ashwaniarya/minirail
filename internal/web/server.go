@@ -128,9 +128,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		rows = append(rows, row)
 	}
 
-	render(w, http.StatusOK, page("index"), map[string]interface{}{
-		"Apps": rows,
-	})
+	render(w, http.StatusOK, page("index"), rows)
 }
 
 func (s *Server) newForm(w http.ResponseWriter, r *http.Request) {

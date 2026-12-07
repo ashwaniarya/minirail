@@ -10,6 +10,6 @@
     "Root": "examples/hello-node",
     "Postgres": false,
     "Valkey": false,
-    "DeployedSHA": "ccf3b819ae1292653f88f2a24ceeb688a5df1f61"
+    "DeployedSHA": "bca7e02f1456ddd0289ea2b403b9780a7daa8ee5"
   }
 ]
