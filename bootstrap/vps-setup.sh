@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # VPS Bootstrap Script for minirail
-# Target: Ubuntu 22.04+ (OVHcloud VPS-2 or similar)
+# Target: Ubuntu 22.04+ (OVHcloud VPS-2, Oracle Cloud A1, or similar)
+# Supports: x86_64 (amd64) and ARM64 (aarch64)
 # Run as root on a fresh VPS
 
 set -euo pipefail
@@ -12,6 +13,7 @@ main() {
     echo "🚀 Starting minirail VPS bootstrap..."
     
     check_prerequisites
+    detect_architecture
     update_system
     create_user
     setup_firewall
@@ -25,11 +27,12 @@ main() {
     echo "✅ Bootstrap complete!"
     echo ""
     echo "Next steps:"
-    echo "1. Copy your minirail binary to /opt/minirail/"
-    echo "2. Create /opt/minirail/.env with required variables"
-    echo "3. Set up systemd service: sudo systemctl enable --now minirail"
-    echo "4. Configure DNS A records for your domain and *.domain"
-    echo "5. Caddy will automatically obtain HTTPS certificates"
+    echo "1. Build minirail for $ARCH_NAME: GOOS=linux GOARCH=$GO_ARCH go build -o minirail ./cmd/minirail"
+    echo "2. Copy binary to /opt/minirail/bin/"
+    echo "3. Create /opt/minirail/.env with required variables"
+    echo "4. Set up systemd service: sudo systemctl enable --now minirail"
+    echo "5. Configure DNS A records for your domain and *.domain"
+    echo "6. Caddy will automatically obtain HTTPS certificates"
 }
 
 check_prerequisites() {
@@ -43,6 +46,32 @@ check_prerequisites() {
         read -r response
         [[ "$response" =~ ^[Yy]$ ]] || exit 1
     fi
+}
+
+detect_architecture() {
+    local arch=$(uname -m)
+    
+    case "$arch" in
+        x86_64)
+            ARCH_NAME="x86_64 (amd64)"
+            GO_ARCH="amd64"
+            DOCKER_ARCH="amd64"
+            ;;
+        aarch64|arm64)
+            ARCH_NAME="ARM64 (aarch64)"
+            GO_ARCH="arm64"
+            DOCKER_ARCH="arm64"
+            ;;
+        *)
+            echo "❌ Unsupported architecture: $arch"
+            echo "   minirail supports: x86_64, aarch64/arm64"
+            exit 1
+            ;;
+    esac
+    
+    echo "📐 Detected architecture: $ARCH_NAME"
+    echo "   Docker platform: linux/$DOCKER_ARCH"
+    echo "   Go build: GOARCH=$GO_ARCH"
 }
 
 update_system() {
@@ -169,8 +198,9 @@ setup_postgres() {
     mkdir -p /var/lib/minirail/postgres
     chown -R 999:999 /var/lib/minirail/postgres
     
-    # Pull postgres image
-    docker pull postgres:17-alpine
+    # Pull postgres image for correct architecture
+    echo "   Pulling postgres:17-alpine for linux/$DOCKER_ARCH..."
+    docker pull --platform linux/$DOCKER_ARCH postgres:17-alpine
     
     # Generate random password
     PG_PASSWORD=$(openssl rand -base64 32)
@@ -179,6 +209,7 @@ setup_postgres() {
     docker run -d \
         --name minirail-postgres \
         --restart unless-stopped \
+        --platform linux/$DOCKER_ARCH \
         -e POSTGRES_PASSWORD="$PG_PASSWORD" \
         -e POSTGRES_DB=postgres \
         -v /var/lib/minirail/postgres:/var/lib/postgresql/data \
@@ -186,9 +217,11 @@ setup_postgres() {
         postgres:17-alpine
     
     echo "   PostgreSQL container created"
+    echo "   Platform: linux/$DOCKER_ARCH"
     echo "   Connection: postgresql://postgres:$PG_PASSWORD@localhost:5432/postgres"
     echo "   ⚠️  Save this password! It's also in: /opt/minirail/postgres-password.txt"
     
+    mkdir -p /opt/minirail
     echo "$PG_PASSWORD" > /opt/minirail/postgres-password.txt
     chmod 600 /opt/minirail/postgres-password.txt
 }
