@@ -1,31 +1,31 @@
 [Unit]
-Description=minirail - Railway-style hosting platform
-After=docker.service caddy.service
+Description=minirail console
+After=docker.service
 Requires=docker.service
-Wants=caddy.service
 
 [Service]
 Type=simple
 User=minirail
 Group=minirail
+SupplementaryGroups=docker
 WorkingDirectory=/opt/minirail
 EnvironmentFile=/opt/minirail/.env
+# Docker CLI writes its config here. ProtectHome used to hide the real
+# home directory and the CLI then failed to start.
+Environment=DOCKER_CONFIG=/var/lib/minirail/docker
 ExecStart=/opt/minirail/bin/minirail
 Restart=always
 RestartSec=5s
 
-# Security
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/opt/minirail /var/lib/minirail /etc/caddy
+ProtectHome=false
+ReadWritePaths=/opt/minirail /var/lib/minirail
 
-# Resource limits
 LimitNOFILE=65536
 MemoryMax=1G
 
-# Logging
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=minirail

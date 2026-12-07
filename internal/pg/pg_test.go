@@ -39,6 +39,21 @@ func TestAppURLSwapsCredentialsAndKeepsQuery(t *testing.T) {
 	}
 }
 
+func TestAppURLRewritesLoopbackToDockerDNS(t *testing.T) {
+	cases := []string{
+		"postgresql://postgres:pw@127.0.0.1:5432/postgres",
+		"postgresql://postgres:pw@localhost:54320/postgres",
+		"postgresql://postgres:pw@[::1]:5432/postgres",
+	}
+	want := "postgresql://app_hello:SECRET@postgres:5432/app_hello"
+	for _, adminURL := range cases {
+		got, err := appURL(adminURL, "app_hello", "SECRET")
+		if err != nil || got != want {
+			t.Fatalf("appURL(%q) = %q, %v", adminURL, got, err)
+		}
+	}
+}
+
 func TestProvisionAgainstRealPostgres(t *testing.T) {
 	adminURL := os.Getenv("MINIRAIL_TEST_PG_URL")
 	if adminURL == "" {

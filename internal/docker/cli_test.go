@@ -10,6 +10,27 @@ import (
 	"minirail/internal/apps"
 )
 
+func TestContainerRunArgsCPULimit(t *testing.T) {
+	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
+	defaultArgs := (&CLI{}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil)
+	if got := flagValue(defaultArgs, "--cpus"); got != DefaultCPULimit {
+		t.Fatalf("default --cpus = %q, want %s", got, DefaultCPULimit)
+	}
+	custom := (&CLI{CPULimit: "1.5"}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil)
+	if got := flagValue(custom, "--cpus"); got != "1.5" {
+		t.Fatalf("custom --cpus = %q", got)
+	}
+}
+
+func flagValue(args []string, flag string) string {
+	for index, arg := range args {
+		if arg == flag && index+1 < len(args) {
+			return args[index+1]
+		}
+	}
+	return ""
+}
+
 func TestContainerName(t *testing.T) {
 	tests := []struct {
 		name     string

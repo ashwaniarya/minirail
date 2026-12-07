@@ -4,10 +4,19 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+)
+
+// AppNetworkHost and AppNetworkPort are how an app container reaches the
+// platform Postgres. The admin URL may use a loopback host and a published
+// host port. Those do not work from another container.
+const (
+	AppNetworkHost = "postgres"
+	AppNetworkPort = "5432"
 )
 
 type Provisioner struct {
@@ -59,5 +68,18 @@ func appURL(adminURL, role, password string) (string, error) {
 	}
 	parsed.User = url.UserPassword(role, password)
 	parsed.Path = "/" + role
+	if isLoopbackHost(parsed.Hostname()) {
+		parsed.Host = net.JoinHostPort(AppNetworkHost, AppNetworkPort)
+	}
 	return parsed.String(), nil
+}
+
+// isLoopbackHost reports hosts that only the machine running minirail can use.
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "::1":
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

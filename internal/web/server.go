@@ -28,6 +28,12 @@ import (
 
 const maxBodyBytes = 1 << 20
 
+// How many times to re-push routes if Caddy is still starting.
+const (
+	routeRestoreAttempts = 5
+	routeRestorePause    = 2 * time.Second
+)
+
 var errBadRequest = errors.New("bad request")
 
 //go:embed templates
@@ -230,7 +236,7 @@ func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
 		return err
 	}
 
-	imageRef := fmt.Sprintf("%s/%s:%s", s.Config.Registry, app.Name, app.DeployedSHA)
+	imageRef := build.ImageRef(s.Config.Registry, app.Name, app.DeployedSHA)
 
 	// Create a one-off container for the cron job
 	// This is a simplified version - in production you'd want to track this better
@@ -381,7 +387,61 @@ func (s *Server) attachPostgres(ctx context.Context, app apps.App) error {
 	}
 
 	env["DATABASE_URL"] = dbURL
-	return s.Store.SaveEnv(app.Name, env)
+	if err := s.Store.SaveEnv(app.Name, env); err != nil {
+		return err
+	}
+	// A running container still has the old environment. Recreate it so
+	// DATABASE_URL is live without a second Deploy click.
+	if app.DeployedSHA == "" {
+		return nil
+	}
+	imageRef := build.ImageRef(s.Config.Registry, app.Name, app.DeployedSHA)
+	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env)
+	if err != nil {
+		return fmt.Errorf("restart app with DATABASE_URL: %w", err)
+	}
+	return nil
+}
+
+// RestoreRoutes puts each deployed web app back in front of Caddy's catch-all.
+// Caddy --resume also reloads its autosaved config. This path covers a start
+// where that autosave is missing, so a reboot still routes.
+func (s *Server) RestoreRoutes(ctx context.Context) error {
+	var lastErr error
+	for attempt := 1; attempt <= routeRestoreAttempts; attempt++ {
+		lastErr = s.restoreRoutesOnce(ctx)
+		if lastErr == nil {
+			return nil
+		}
+		if attempt == routeRestoreAttempts {
+			break
+		}
+		timer := time.NewTimer(routeRestorePause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
+func (s *Server) restoreRoutesOnce(ctx context.Context) error {
+	allApps, err := s.Store.ListApps()
+	if err != nil {
+		return err
+	}
+	for _, app := range allApps {
+		if app.Type != apps.Web || app.DeployedSHA == "" {
+			continue
+		}
+		containerName := fmt.Sprintf("minirail-%s-web", app.Name)
+		if err := s.CaddyClient.AddRoute(ctx, app, s.Config.Domain, containerName, app.Port); err != nil {
+			return fmt.Errorf("restore %s: %w", app.Name, err)
+		}
+	}
+	return nil
 }
 
 func (s *Server) remove(w http.ResponseWriter, r *http.Request) {

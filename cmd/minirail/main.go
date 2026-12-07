@@ -52,6 +52,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	dockerCLI.CPULimit = os.Getenv("APP_CPU_LIMIT")
 
 	// Initialize Caddy client
 	caddyClient := caddy.NewClient(config.CaddyAdminURL)
@@ -88,6 +89,10 @@ func run() error {
 
 	if config.PGAdminURL != "" {
 		server.Provision = pg.Provisioner{AdminURL: config.PGAdminURL}.Provision
+	}
+
+	if err := server.RestoreRoutes(ctx); err != nil {
+		log.Printf("Warning: Caddy routes were not restored: %v", err)
 	}
 
 	// Start HTTP server

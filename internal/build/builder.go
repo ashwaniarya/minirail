@@ -232,15 +232,7 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir string) (string, string, error) {
 	contextDir := filepath.Join(workDir, "repo", app.Root)
 
-	// For local mode (localhost:5000), don't use registry prefix to avoid conflicts with AirPlay etc.
-	// The image stays local and doesn't need push/pull
-	var imageTag string
-	useRegistry := b.Registry != "" && b.Registry != "localhost:5000"
-	if useRegistry {
-		imageTag = fmt.Sprintf("%s/%s:%s", b.Registry, app.Name, sha)
-	} else {
-		imageTag = fmt.Sprintf("minirail/%s:%s", app.Name, sha)
-	}
+	imageTag := ImageRef(b.Registry, app.Name, sha)
 
 	// Check for Dockerfile
 	dockerfilePath := filepath.Join(contextDir, "Dockerfile")
@@ -264,8 +256,8 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 		return "", buildOutput.String(), fmt.Errorf("docker build: %w", err)
 	}
 
-	// Push to registry only if not local mode
-	if useRegistry {
+	// Push only when the tag names a real registry. Local tags stay on this host.
+	if b.Registry != "" && b.Registry != localRegistry {
 		log.Printf("Pushing image to registry %s", b.Registry)
 
 		// Login to registry

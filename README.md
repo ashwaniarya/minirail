@@ -32,7 +32,7 @@ graph TB
 
 **How it works:**
 - **Console**: Go web app that manages apps, triggers builds, runs containers
-- **Docker**: Builds images from Dockerfiles, runs containers with published ports
+- **Docker**: Builds images from Dockerfiles and runs them on the minirail network
 - **Caddy**: Reverse proxy with automatic HTTPS (Let's Encrypt)
 - **Apps**: Your containers, each gets a subdomain and optional Postgres database
 - **State**: JSON files in `data/` directory (no external database)
@@ -109,56 +109,82 @@ docker compose -f docker-compose.local.yml down
 
 ## Deploy on a VPS
 
-Tested on Ubuntu 22.04 LTS (generic Linux, any VPS provider).
+The intended host is an Oracle Cloud Always Free Ampere A1 (ARM64, Ubuntu) in your home region. A Hetzner ARM64 Ubuntu VM is the fallback. The same script runs on either. It does not deploy anything by itself until you run it on the VM.
 
 ### Prerequisites
 
-- VPS with public IP (1 GB RAM minimum, 2 GB recommended)
-- Domain name with wildcard DNS: `*.yourdomain.com` and `yourdomain.com` both pointing to your VPS IP
-- Ports 80 and 443 open to the internet
+- Ubuntu 22.04 or 24.04, x86_64 or ARM64, with a public IPv4
+- 4 GB RAM is a practical floor once Postgres and a Docker build are both running
+- DNS: `yourdomain.com` and `*.yourdomain.com` point at the VM (DNS only, no proxy)
+- Cloud firewall allows TCP 22, TCP 80, TCP 443, and UDP 443
+
+On Oracle, also add those ports to the VCN security list. Do not enable ufw there. Oracle warns that ufw can stop an Ubuntu VM from booting. The script's default is iptables.
 
 ### Bootstrap
 
+Clone the repo on the VM, then run the script from that checkout. It reads the domain and the certificate email. It does not ignore them, and it does not use a placeholder email.
+
 ```bash
-# On your VPS
-curl -fsSL https://raw.githubusercontent.com/ashwaniarya/minirail/main/bootstrap/vps-setup.sh | sudo bash -s -- yourdomain.com admin@example.com
-
-# Wait for setup (5-10 minutes)
-# Script installs: Docker, Caddy, Postgres, builds minirail, configures systemd
-
-# Check status
-sudo systemctl status minirail
-sudo systemctl status caddy
-
-# View logs
-sudo journalctl -u minirail -f
+git clone https://github.com/ashwaniarya/minirail
+cd minirail
+sudo ./bootstrap/vps-setup.sh yourdomain.com you@example.com
 ```
 
-The bootstrap script:
-- Installs Docker Engine
-- Creates `minirail` user and directories
-- Builds minirail from source
-- Sets up Postgres and Caddy containers
-- Creates systemd service
-- **Generates random admin password** (saved to `/opt/minirail/.env`)
+What that run does, in order:
 
-**Get admin password:**
+1. Installs Docker Engine
+2. Creates the `minirail` user in the `docker` group (the group exists only after Docker is installed)
+3. Opens 22, 80, and 443 with iptables and saves them with netfilter-persistent
+4. Installs Go and builds `/opt/minirail/bin/minirail`
+5. Starts Caddy and Postgres with `bootstrap/platform.compose.yml`
+6. Writes `/opt/minirail/.env` and installs the systemd unit
+
+Caddy is a container on the `minirail` network, so it can dial `minirail-<app>-web:<port>`. Postgres is on that same network under the name `postgres`. The console on the host uses `127.0.0.1` and the published Postgres port. An app's `DATABASE_URL` uses `postgres:5432` when the admin URL is a loopback address.
+
+The Caddy admin API listens on `172.30.255.2:2019` on a private network. App containers are not attached to it. minirail uses `CADDY_ADMIN_URL=http://172.30.255.2:2019`.
+
+A second run is safe. It keeps the passwords already on disk and does not print them. Read them on the VM:
+
 ```bash
-sudo cat /opt/minirail/.env | grep ADMIN_PASSWORD
+sudo grep '^ADMIN_PASSWORD=' /opt/minirail/.env
 ```
 
 **Dashboard:** `https://console.yourdomain.com`
 
+**Firewall choices:**
+
+| MINIRAIL_FIREWALL | What happens |
+|---|---|
+| `iptables` (default) | Host rules for 22, 80, 443. Use this on Oracle. |
+| `none` | Script does not touch the host firewall. Use the cloud firewall (a good fit for Hetzner). |
+| `ufw` | Runs ufw. Do not use this on Oracle Ubuntu images. |
+
+```bash
+sudo MINIRAIL_FIREWALL=none ./bootstrap/vps-setup.sh yourdomain.com you@example.com
+```
+
+**Check:**
+
+```bash
+sudo systemctl status minirail
+sudo docker compose --env-file /opt/minirail/.env -f /opt/minirail/platform/platform.compose.yml ps
+sudo journalctl -u minirail -f
+```
+
+There is no host `caddy` service. Restarting the Caddy container keeps app routes (`caddy run --resume`). Starting minirail also re-pushes routes from its saved apps.
+
+To prove the same topology without a public DNS name, point compose at `bootstrap/Caddyfile.http` (`auto_https off`) and run `bash scripts/vps-e2e.sh`.
+
 ### DNS Setup
 
-Before running bootstrap, configure DNS with your domain registrar:
+Before the certificates succeed, both names must reach the VM:
 
-| Type | Name | Value | TTL |
-|------|------|-------|-----|
-| A | @ | `your.vps.ip` | 300 |
-| A | * | `your.vps.ip` | 300 |
+| Type | Name | Value | Proxy |
+|------|------|-------|-------|
+| A | yourdomain.com | VM public IP | off |
+| A | *.yourdomain.com | VM public IP | off |
 
-Wait for DNS propagation (check with `dig yourdomain.com` and `dig random.yourdomain.com`).
+`dig console.yourdomain.com` should show the VM address. A proxied record hides the VM from Let's Encrypt.
 
 ## Deploying an App
 
@@ -200,9 +226,9 @@ In app detail page:
 1. Click "Attach Postgres"
 2. Database and user created automatically
 3. `DATABASE_URL` injected into app environment
-4. Format: `postgres://user:pass@postgres:5432/dbname`
+4. Format: `postgresql://user:pass@postgres:5432/dbname`
 
-Your app connects to Postgres on hostname `postgres` (Docker network).
+The app connects on the Docker network. The hostname is `postgres` and the port is `5432`, including when the host itself uses `127.0.0.1` and a different published port. Attaching Postgres restarts a deployed container so the new URL is in its environment. A non-loopback admin URL (an external database) is left as-is.
 
 ### GitHub Webhook (Auto-deploy on push)
 
@@ -257,7 +283,7 @@ Honest list of what is not yet implemented or has constraints:
 **Current Design Constraints:**
 - **Single host**: All containers run on one VPS (vertical scaling only)
 - **Docker networking**: Containers use minirail bridge network with stable names, Caddy routes to container:port automatically. For VMs with broken bridge networking, set `USE_PUBLISHED_PORTS=true` to fall back to published ports via host.docker.internal
-- **Resource limits**: Basic limits set (512M memory, 0.1 CPU per container) but can be adjusted
+- **Resource limits**: 512 MB memory per app. CPU defaults to 1 and is `APP_CPU_LIMIT` (Docker `--cpus`, for example `0.5` or `2`)
 - **No secrets management**: Environment variables stored in plain JSON files
 - **Basic auth only**: One admin password for entire dashboard (no user accounts)
 

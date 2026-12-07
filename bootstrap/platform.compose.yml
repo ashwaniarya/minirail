@@ -1,0 +1,74 @@
+# Platform services for one VPS. minirail runs on the host and drives Docker.
+# Caddy and Postgres join the same network as app containers (name: minirail).
+# The Caddy admin API listens only on caddy-admin, which apps are not on.
+
+name: minirail-platform
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: minirail-caddy
+    restart: unless-stopped
+    # --resume reloads the config minirail last wrote, so routes survive a
+    # Caddy restart even before minirail starts and re-pushes them.
+    command: ["caddy", "run", "--resume", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    ports:
+      - "${CADDY_HTTP_PORT:-80}:80"
+      - "${CADDY_HTTPS_PORT:-443}:443"
+      - "${CADDY_HTTPS_PORT:-443}:443/udp"
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      DOMAIN: ${DOMAIN:?set DOMAIN}
+      MINIRAIL_PORT: ${MINIRAIL_PORT:-8080}
+      CADDY_ADMIN_IP: ${CADDY_ADMIN_IP:-172.30.255.2}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${CADDYFILE:-./Caddyfile}:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      minirail: {}
+      caddy-admin:
+        ipv4_address: ${CADDY_ADMIN_IP:-172.30.255.2}
+    mem_limit: 256m
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: minirail-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+    secrets: [pg_password]
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    networks:
+      minirail:
+        aliases: [postgres]
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+secrets:
+  pg_password:
+    file: ${PG_PASSWORD_FILE:-/opt/minirail/postgres-password.txt}
+
+networks:
+  minirail:
+    name: minirail
+  caddy-admin:
+    name: minirail-caddy-admin
+    internal: true
+    ipam:
+      config:
+        - subnet: ${CADDY_ADMIN_SUBNET:-172.30.255.0/29}
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}
+  pg_data: {}
