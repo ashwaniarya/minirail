@@ -2,7 +2,7 @@
 
 A lightweight Railway-style hosting platform that runs on a single VPS. Push to GitHub, and minirail builds and deploys your app with automatic HTTPS.
 
-**🎯 Target:** OVHcloud VPS-2 (4 vCore / 8 GB / 75 GB) or similar Ubuntu VPS  
+**🎯 Target:** VPS with 4+ vCPU / 8+ GB RAM (e.g. OVHcloud VPS-2, Hetzner CX31, Linode 8GB) running Ubuntu 22.04+  
 **🐧 OS:** Ubuntu 22.04+  
 **📦 Stack:** Docker Engine + Caddy + PostgreSQL  
 **🏗️ Architectures:** x86_64 (amd64) and ARM64 (aarch64)  

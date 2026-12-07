@@ -15,7 +15,7 @@ import (
 
 const (
 	DefaultAdminURL = "http://localhost:2019"
-	ConfigPath      = "/config/apps/http/servers/minirail/routes"
+	ConfigPath      = "/config/apps/http/servers/srv0/routes"
 )
 
 // Client manages Caddy reverse proxy configuration via the admin API.

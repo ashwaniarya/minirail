@@ -1,1 +1,15 @@
-[]
+[
+  {
+    "Name": "hello",
+    "Repo": "https://github.com/ashwaniarya/minirail",
+    "Branch": "cursor/vps-docker-caddy-rewrite-2d93",
+    "Type": "web",
+    "Port": 8080,
+    "Schedule": "",
+    "Replicas": 1,
+    "Root": "examples/hello-node",
+    "Postgres": false,
+    "Valkey": false,
+    "DeployedSHA": "ccf3b819ae1292653f88f2a24ceeb688a5df1f61"
+  }
+]
