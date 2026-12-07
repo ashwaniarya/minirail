@@ -234,16 +234,6 @@ Environment variables in `/opt/minirail/.env`:
 - ✅ Dashboard UI
 - ✅ Log streaming
 
-## Estimated Cost
-
-**OVHcloud VPS-2 (Mumbai):** ~₹1,200/month (~$14/month)
-- 4 vCore
-- 8 GB RAM
-- 75 GB SSD
-- 500 Mbps bandwidth
-
-**Compare to K8s version:** ~$80/month on DigitalOcean
-
 ## Limitations
 
 - Single-node: no horizontal scaling or high availability
