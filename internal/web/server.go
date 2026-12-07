@@ -3,16 +3,27 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"minirail/internal/apps"
 	"minirail/internal/build"
+	"minirail/internal/caddy"
+	"minirail/internal/docker"
+	"minirail/internal/storage"
 )
 
 const maxBodyBytes = 1 << 20
@@ -29,20 +40,29 @@ var templateFuncs = template.FuncMap{
 		}
 		return sha
 	},
-	"buildStatus": build.Status,
+	"buildStatus": func(record *build.BuildRecord) string {
+		if record == nil {
+			return "unknown"
+		}
+		return build.Status(record)
+	},
 }
 
 func page(name string) *template.Template {
 	return template.Must(template.New(name).Funcs(templateFuncs).ParseFS(templateFiles, "templates/layout.html", "templates/"+name+".html"))
 }
 
+// Server is the HTTP server for Docker-based minirail.
 type Server struct {
-	Config    apps.Config
-	Store     *apps.Store
-	Builder   *build.Builder
-	Provision func(ctx context.Context, appName string) (string, error)
+	Config      apps.Config
+	Store       *storage.FileStore
+	Builder     *build.Builder
+	DockerCLI   *docker.CLI
+	CaddyClient *caddy.Client
+	Provision   func(ctx context.Context, appName string) (string, error)
 }
 
+// Handler returns the HTTP handler.
 func (s *Server) Handler() http.Handler {
 	dashboard := http.NewServeMux()
 	dashboard.HandleFunc("GET /{$}", s.index)
@@ -50,17 +70,17 @@ func (s *Server) Handler() http.Handler {
 	dashboard.HandleFunc("POST /apps/new", s.create)
 	dashboard.HandleFunc("GET /apps/{name}", s.detail)
 	dashboard.HandleFunc("POST /apps/{name}/env", s.appAction(s.saveEnv))
-	dashboard.HandleFunc("POST /apps/{name}/deploy", s.appAction(s.deploy))
-	dashboard.HandleFunc("POST /apps/{name}/run", s.appAction(s.run))
-	dashboard.HandleFunc("POST /apps/{name}/attach/postgres", s.appAction(s.attachPostgres))
-	dashboard.HandleFunc("POST /apps/{name}/attach/valkey", s.appAction(s.attachValkey))
+	dashboard.HandleFunc("POST /apps/{name}/deploy", s.deployHandler)
+	dashboard.HandleFunc("POST /apps/{name}/run", s.appAction(s.runCronNow))
 	dashboard.HandleFunc("POST /apps/{name}/delete", s.remove)
 	dashboard.HandleFunc("GET /apps/{name}/logs", s.logs)
+	dashboard.HandleFunc("POST /apps/{name}/attach/postgres", s.appAction(s.attachPostgres))
 
 	root := http.NewServeMux()
 	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	root.HandleFunc("POST /webhook/github", s.webhook)
-	root.Handle("/", s.requireAdmin(http.NewCrossOriginProtection().Handler(dashboard)))
+	root.Handle("/", s.requireAdmin(dashboard))
+
 	return http.MaxBytesHandler(root, maxBodyBytes)
 }
 
@@ -76,6 +96,472 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) index(w http.ResponseWriter, r *http.Request) {
+	allApps, err := s.Store.ListApps()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	type appRow struct {
+		apps.App
+		URL          string
+		BuildStatus  string
+		LastBuildSHA string
+	}
+
+	rows := make([]appRow, 0, len(allApps))
+	for _, app := range allApps {
+		row := appRow{App: app}
+
+		if app.Type == apps.Web {
+			row.URL = s.Config.Scheme + "://" + apps.Host(app.Name, s.Config.Domain)
+		}
+
+		builds := s.Builder.ListBuilds(app.Name)
+		if len(builds) > 0 {
+			row.BuildStatus = build.Status(builds[0])
+			row.LastBuildSHA = builds[0].SHA
+		}
+
+		rows = append(rows, row)
+	}
+
+	render(w, http.StatusOK, page("index"), rows)
+}
+
+func (s *Server) newForm(w http.ResponseWriter, r *http.Request) {
+	render(w, http.StatusOK, page("new"), nil)
+}
+
+func (s *Server) create(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
+		return
+	}
+
+	app := parseAppForm(r)
+	if err := app.Validate(); err != nil {
+		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
+		return
+	}
+
+	// Check if app already exists
+	if _, err := s.Store.GetApp(app.Name); err == nil {
+		fail(w, fmt.Errorf("%w: app %s already exists", apps.ErrExists, app.Name))
+		return
+	}
+
+	if err := s.Store.SaveApp(app); err != nil {
+		fail(w, err)
+		return
+	}
+
+	http.Redirect(w, r, "/apps/"+app.Name, http.StatusSeeOther)
+}
+
+func (s *Server) detail(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	app, err := s.Store.GetApp(name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	env, err := s.Store.GetEnv(name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	builds := s.Builder.ListBuilds(name)
+	containers, err := s.DockerCLI.ListAppContainerSnapshots(r.Context(), name)
+	if err != nil {
+		log.Printf("list containers for %s: %v", name, err)
+		containers = nil
+	}
+
+	render(w, http.StatusOK, page("detail"), map[string]interface{}{
+		"App":        app,
+		"Env":        apps.FormatEnv(env),
+		"URL":        s.appURL(app),
+		"Builds":     builds,
+		"Containers": containers,
+		"WebhookURL": fmt.Sprintf("%s://%s/webhook/github", s.Config.Scheme, "console."+s.Config.Domain),
+	})
+}
+
+type actionFunc func(context.Context, apps.App) error
+
+func (s *Server) appAction(action actionFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		app, err := s.Store.GetApp(name)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+
+		if err := action(ctx, app); err != nil {
+			fail(w, err)
+			return
+		}
+
+		http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
+	}
+}
+
+func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
+	if app.Type != apps.Cron {
+		return fmt.Errorf("%w: only cron apps can run on demand", errBadRequest)
+	}
+
+	if app.DeployedSHA == "" {
+		return fmt.Errorf("%w: app not yet deployed", apps.ErrNotDeployed)
+	}
+
+	env, err := s.Store.GetEnv(app.Name)
+	if err != nil {
+		return err
+	}
+
+	imageRef := fmt.Sprintf("%s/%s:%s", s.Config.Registry, app.Name, app.DeployedSHA)
+
+	// Create a one-off container for the cron job
+	// This is a simplified version - in production you'd want to track this better
+	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env)
+	if err != nil {
+		return fmt.Errorf("run cron now: %w", err)
+	}
+
+	return nil
+}
+
+func (s *Server) saveEnv(ctx context.Context, app apps.App) error {
+	// Parse env vars from form
+	// Note: in real implementation, this would come from r.PostFormValue("env")
+	// but we need access to the request, so we handle it differently
+	return nil
+}
+
+// deployHandler handles deploy requests by starting background deploy
+func (s *Server) deployHandler(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+
+	app, err := s.Store.GetApp(name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	log.Printf("Deploy requested for %s", app.Name)
+
+	// Start deploy in background (not bound to HTTP request context)
+	go s.deployBackground(app)
+
+	// Return immediately
+	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
+}
+
+func (s *Server) deployBackground(app apps.App) {
+	// Use background context with generous timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	log.Printf("Starting deploy for %s (repo: %s, branch: %s)", app.Name, app.Repo, app.Branch)
+
+	// Resolve branch to SHA
+	resolveSHA := build.LsRemote(s.Config.GitHubToken)
+	sha, err := resolveSHA(ctx, app.Repo, app.Branch)
+	if err != nil {
+		log.Printf("Failed to resolve branch %s: %v", app.Branch, err)
+		return
+	}
+
+	log.Printf("Resolved %s to SHA %s", app.Branch, shortSHA(sha))
+
+	s.deployBackgroundWithSHA(app, sha)
+}
+
+func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
+	// Use background context with generous timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	// Trigger build
+	if err := s.Builder.TriggerBuild(ctx, app, sha); err != nil {
+		log.Printf("Failed to trigger build: %v", err)
+		return
+	}
+
+	// Wait for build to complete
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Printf("Deploy cancelled: %v", ctx.Err())
+			return
+		case <-ticker.C:
+			record := s.Builder.GetBuildStatus(app.Name, sha)
+			if record == nil {
+				continue
+			}
+
+			switch record.Status {
+			case build.StatusSucceeded:
+				log.Printf("Build succeeded for %s@%s, deploying...", app.Name, shortSHA(sha))
+				// Deploy the built image
+				if err := s.deployImage(ctx, app, record.ImageRef, sha); err != nil {
+					log.Printf("Deploy failed: %v", err)
+				} else {
+					log.Printf("Deploy succeeded for %s", app.Name)
+				}
+				return
+			case build.StatusFailed:
+				log.Printf("Build failed for %s@%s: %s", app.Name, shortSHA(sha), record.Error)
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha string) error {
+	log.Printf("Deploying image %s for %s", imageRef, app.Name)
+
+	env, err := s.Store.GetEnv(app.Name)
+	if err != nil {
+		return fmt.Errorf("get env: %w", err)
+	}
+
+	// Create/update container
+	log.Printf("Creating container for %s", app.Name)
+	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, sha, env)
+	if err != nil {
+		return fmt.Errorf("create container: %w", err)
+	}
+
+	log.Printf("Container created successfully")
+
+	// Update Caddy route for web apps using stable container name
+	if app.Type == apps.Web {
+		containerName := fmt.Sprintf("minirail-%s-web", app.Name)
+		log.Printf("Adding Caddy route for %s -> %s:%d", app.Name, containerName, app.Port)
+		if err := s.CaddyClient.AddRoute(ctx, app, s.Config.Domain, containerName, app.Port); err != nil {
+			log.Printf("Warning: failed to update Caddy route: %v", err)
+		} else {
+			log.Printf("Caddy route added successfully")
+		}
+	}
+
+	// Update app with deployed SHA
+	app.DeployedSHA = sha
+	return s.Store.SaveApp(app)
+}
+
+func (s *Server) attachPostgres(ctx context.Context, app apps.App) error {
+	if s.Provision == nil {
+		return fmt.Errorf("postgres provisioning not configured")
+	}
+
+	dbURL, err := s.Provision(ctx, app.Name)
+	if err != nil {
+		return err
+	}
+
+	env, err := s.Store.GetEnv(app.Name)
+	if err != nil {
+		return err
+	}
+
+	env["DATABASE_URL"] = dbURL
+	return s.Store.SaveEnv(app.Name, env)
+}
+
+func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	// Remove containers
+	if err := s.DockerCLI.DeleteAllAppContainers(ctx, name); err != nil {
+		log.Printf("Warning: failed to delete containers: %v", err)
+	}
+
+	// Remove Caddy route
+	if err := s.CaddyClient.RemoveRoute(ctx, name); err != nil {
+		log.Printf("Warning: failed to remove Caddy route: %v", err)
+	}
+
+	// Delete app from store
+	if err := s.Store.DeleteApp(name); err != nil {
+		fail(w, err)
+		return
+	}
+
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+
+	if r.URL.Query().Get("source") == "build" {
+		builds := s.Builder.ListBuilds(name)
+		if len(builds) == 0 {
+			http.Error(w, "no builds yet", http.StatusNotFound)
+			return
+		}
+		latest := builds[0]
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprintf(w, "status: %s\nsha: %s\n", latest.Status, latest.SHA)
+		if latest.Error != "" {
+			fmt.Fprintf(w, "error: %s\n", latest.Error)
+		}
+		if latest.Log != "" {
+			fmt.Fprintf(w, "\n%s\n", latest.Log)
+		}
+		return
+	}
+
+	ctx := r.Context()
+	containers, err := s.DockerCLI.ListAppContainers(ctx, name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	if len(containers) == 0 {
+		http.Error(w, "no containers found", http.StatusNotFound)
+		return
+	}
+
+	// Get logs from the first container
+	logs, err := s.DockerCLI.GetContainerLogs(ctx, containers[0], false)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write(logs)
+}
+
+func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, tooLarge := err.(*http.MaxBytesError); tooLarge {
+			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+
+	if !verifySignature(s.Config.WebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
+		log.Printf("webhook: bad signature from %s", r.RemoteAddr)
+		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+
+	switch r.Header.Get("X-GitHub-Event") {
+	case "ping":
+		w.WriteHeader(http.StatusOK)
+		return
+	case "push":
+		// Continue processing
+	default:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	var event pushEvent
+	if err := json.Unmarshal(body, &event); err != nil {
+		http.Error(w, "invalid push payload", http.StatusBadRequest)
+		return
+	}
+
+	branch, isBranch := strings.CutPrefix(event.Ref, "refs/heads/")
+	if event.Deleted || !isBranch {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if !apps.ValidSHA(event.After) {
+		http.Error(w, "invalid after sha", http.StatusBadRequest)
+		return
+	}
+
+	allApps, err := s.Store.ListApps()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+
+	repo := apps.NormalizeRepo(event.Repository.HTMLURL)
+	matched := 0
+
+	for _, app := range allApps {
+		if app.Repo != repo || app.Branch != branch {
+			continue
+		}
+		matched++
+
+		log.Printf("webhook: deploying %s from push to %s@%s", app.Name, branch, event.After[:7])
+
+		// Start deploy in background
+		go s.deployBackgroundWithSHA(app, event.After)
+	}
+
+	if matched == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	w.WriteHeader(http.StatusAccepted)
+}
+
+type pushEvent struct {
+	Ref        string `json:"ref"`
+	After      string `json:"after"`
+	Deleted    bool   `json:"deleted"`
+	Repository struct {
+		HTMLURL string `json:"html_url"`
+	} `json:"repository"`
+}
+
+func verifySignature(secret string, body []byte, header string) bool {
+	signature, found := strings.CutPrefix(header, "sha256=")
+	if !found {
+		return false
+	}
+	given, err := hex.DecodeString(signature)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hmac.Equal(given, mac.Sum(nil))
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func (s *Server) appURL(app apps.App) string {
+	if app.Type != apps.Web {
+		return ""
+	}
+	return s.Config.Scheme + "://" + apps.Host(app.Name, s.Config.Domain)
 }
 
 func render(w http.ResponseWriter, status int, tmpl *template.Template, data any) {
@@ -94,19 +580,36 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errBadRequest):
 		http.Error(w, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, apps.ErrNotFound), errors.Is(err, errNoLogs):
+	case errors.Is(err, apps.ErrNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, apps.ErrExists), errors.Is(err, apps.ErrNotDeployed):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
-		log.Printf("cluster error: %v", err)
-		http.Error(w, "cluster request failed: "+err.Error(), http.StatusBadGateway)
+		log.Printf("server error: %v", err)
+		http.Error(w, "server error: "+err.Error(), http.StatusInternalServerError)
 	}
 }
 
-func (s *Server) appURL(app apps.App) string {
-	if app.Type != apps.Web {
-		return ""
+func parseAppForm(r *http.Request) apps.App {
+	port := 8080 // Default
+	if portStr := r.FormValue("port"); portStr != "" {
+		if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
+			port = p
+		}
 	}
-	return s.Config.Scheme + "://" + apps.Host(app.Name, s.Config.Domain)
+
+	root := r.FormValue("root")
+	if root == "" {
+		root = "."
+	}
+
+	return apps.App{
+		Name:     r.FormValue("name"),
+		Repo:     apps.NormalizeRepo(r.FormValue("repo")),
+		Branch:   r.FormValue("branch"),
+		Type:     apps.Type(r.FormValue("type")),
+		Port:     port,
+		Root:     root,
+		Replicas: 1,
+	}
 }

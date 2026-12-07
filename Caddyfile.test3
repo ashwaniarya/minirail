@@ -1,0 +1,16 @@
+{
+    admin :2019
+    auto_https off
+}
+
+hello.localhost {
+    reverse_proxy minirail-hello-web:8080
+}
+
+console.localhost {
+    reverse_proxy host.docker.internal:8080
+}
+
+:80 {
+    respond "minirail - no route" 404
+}

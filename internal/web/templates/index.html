@@ -5,11 +5,11 @@
 <tr><th>Name</th><th>Type</th><th>URL</th><th>Deployed</th><th>Last build</th></tr>
 {{range .}}
 <tr>
-<td><a href="/apps/{{.App.Name}}">{{.App.Name}}</a></td>
-<td>{{.App.Type}}</td>
+<td><a href="/apps/{{.Name}}">{{.Name}}</a></td>
+<td>{{.Type}}</td>
 <td>{{if .URL}}<a href="{{.URL}}">{{.URL}}</a>{{end}}</td>
-<td>{{short .App.DeployedSHA}}</td>
-<td>{{.LastBuild}}</td>
+<td>{{short .DeployedSHA}}</td>
+<td>{{.BuildStatus}} {{if .LastBuildSHA}}({{short .LastBuildSHA}}){{end}}</td>
 </tr>
 {{end}}
 </table>

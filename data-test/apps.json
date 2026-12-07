@@ -1,0 +1,28 @@
+[
+  {
+    "Name": "hello",
+    "Repo": "https://github.com/ashwaniarya/minirail",
+    "Branch": "cursor/vps-docker-caddy-rewrite-2d93",
+    "Type": "web",
+    "Port": 8080,
+    "Schedule": "",
+    "Replicas": 1,
+    "Root": "examples/hello-node",
+    "Postgres": false,
+    "Valkey": false,
+    "DeployedSHA": "3fe8849e8237afd8c9c9783b34f207cfee11c103"
+  },
+  {
+    "Name": "e2e-test",
+    "Repo": "https://github.com/ashwaniarya/minirail",
+    "Branch": "cursor/vps-docker-caddy-rewrite-2d93",
+    "Type": "web",
+    "Port": 8080,
+    "Schedule": "",
+    "Replicas": 1,
+    "Root": ".",
+    "Postgres": false,
+    "Valkey": false,
+    "DeployedSHA": ""
+  }
+]

@@ -1,0 +1,16 @@
+{
+    admin :2019
+    auto_https off
+}
+
+console.localhost {
+    reverse_proxy localhost:8080
+}
+
+*.localhost {
+    reverse_proxy localhost:8080
+}
+
+:80 {
+    respond "minirail test" 404
+}

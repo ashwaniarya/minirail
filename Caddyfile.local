@@ -1,0 +1,18 @@
+{
+    admin :2019
+    auto_https off
+}
+
+# Exact hosts. minirail inserts each app route before the catch-all below.
+http://console.localhost {
+    reverse_proxy host.docker.internal:{$MINIRAIL_PORT:8080}
+}
+
+http://localhost {
+    respond "minirail local" 200
+}
+
+# Terminal catch-all. App routes must be placed ahead of this one.
+http://*.localhost {
+    respond "No app found" 404
+}

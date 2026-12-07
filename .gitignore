@@ -3,3 +3,24 @@
 *.tfstate.*
 image.auto.tfvars.json
 kubeconfig.yaml
+
+# Test artifacts
+node_modules/
+data-test/
+builds-test/
+.env.test
+*.test
+start-test.sh
+
+# Build output (root only; internal/build is the Go package)
+minirail
+*.exe
+/dist/
+/build/
+
+# Logs
+*.log
+
+# Python probe tests
+__pycache__/
+*.pyc

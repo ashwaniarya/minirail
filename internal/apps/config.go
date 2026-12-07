@@ -1,67 +1,77 @@
 package apps
 
 import (
+	"errors"
 	"fmt"
-	"strings"
 )
 
+// Config holds the control plane configuration for Docker-based deployment.
 type Config struct {
-	Namespace        string
-	Domain           string
-	Scheme           string
-	Registry         string
-	RegistryInsecure bool
-	ControlImage     string
-	BuildkitImage    string
-	RailpackFrontend string
-	GitHubToken      string
-	WebhookSecret    string
-	AdminPassword    string
-	PGAdminURL       string
-	ValkeyEnabled    bool
-	Addr             string
+	Addr           string
+	Domain         string
+	Scheme         string
+	AdminPassword  string
+	WebhookSecret  string
+	GitHubToken    string
+	PGAdminURL     string
+	Registry       string
+	RegistryUser   string
+	RegistryPass   string
+	BuildkitImage  string
+	CaddyAdminURL  string
+	DataDir        string
 }
 
+// LoadConfig reads configuration from environment variables.
 func LoadConfig(getenv func(string) string) (Config, error) {
-	valueOr := func(key, fallback string) string {
-		if value := getenv(key); value != "" {
-			return value
-		}
-		return fallback
-	}
 	config := Config{
-		Namespace:        valueOr("MINIRAIL_NAMESPACE", "apps"),
-		Domain:           getenv("MINIRAIL_DOMAIN"),
-		Scheme:           valueOr("MINIRAIL_SCHEME", "https"),
-		Registry:         getenv("MINIRAIL_REGISTRY"),
-		RegistryInsecure: getenv("MINIRAIL_REGISTRY_INSECURE") == "true",
-		ControlImage:     getenv("MINIRAIL_CONTROL_IMAGE"),
-		BuildkitImage:    valueOr("MINIRAIL_BUILDKIT_IMAGE", "moby/buildkit:v0.33.1-rootless"),
-		RailpackFrontend: valueOr("MINIRAIL_RAILPACK_FRONTEND", "ghcr.io/railwayapp/railpack-frontend:v0.40.1"),
-		GitHubToken:      getenv("GITHUB_TOKEN"),
-		WebhookSecret:    getenv("WEBHOOK_SECRET"),
-		AdminPassword:    getenv("ADMIN_PASSWORD"),
-		PGAdminURL:       getenv("PG_ADMIN_URL"),
-		ValkeyEnabled:    getenv("MINIRAIL_VALKEY") == "true",
-		Addr:             valueOr("MINIRAIL_ADDR", ":8080"),
+		Addr:           getOrDefault(getenv, "ADDR", ":8080"),
+		Domain:         getenv("DOMAIN"),
+		Scheme:         getOrDefault(getenv, "SCHEME", "https"),
+		AdminPassword:  getenv("ADMIN_PASSWORD"),
+		WebhookSecret:  getenv("WEBHOOK_SECRET"),
+		GitHubToken:    getenv("GITHUB_TOKEN"),
+		PGAdminURL:     getenv("PG_ADMIN_URL"),
+		Registry:       getOrDefault(getenv, "REGISTRY", "localhost:5000"),
+		RegistryUser:   getenv("REGISTRY_USER"),
+		RegistryPass:   getenv("REGISTRY_PASS"),
+		BuildkitImage:  getOrDefault(getenv, "BUILDKIT_IMAGE", "moby/buildkit:v0.33.1-rootless"),
+		CaddyAdminURL:  getOrDefault(getenv, "CADDY_ADMIN_URL", "http://localhost:2019"),
+		DataDir:        getOrDefault(getenv, "DATA_DIR", "/opt/minirail/data"),
 	}
+
 	var missing []string
-	for _, required := range []struct{ key, value string }{
-		{"MINIRAIL_DOMAIN", config.Domain},
-		{"MINIRAIL_REGISTRY", config.Registry},
-		{"MINIRAIL_CONTROL_IMAGE", config.ControlImage},
-		{"WEBHOOK_SECRET", config.WebhookSecret},
-		{"ADMIN_PASSWORD", config.AdminPassword},
-	} {
-		if required.value == "" {
-			missing = append(missing, required.key)
-		}
+	if config.Domain == "" {
+		missing = append(missing, "DOMAIN")
 	}
+	if config.AdminPassword == "" {
+		missing = append(missing, "ADMIN_PASSWORD")
+	}
+	if config.WebhookSecret == "" {
+		missing = append(missing, "WEBHOOK_SECRET")
+	}
+
 	if len(missing) > 0 {
-		return Config{}, fmt.Errorf("missing required env: %s", strings.Join(missing, ", "))
+		return Config{}, fmt.Errorf("missing required env vars: %v", missing)
 	}
-	if config.Scheme != "https" && config.Scheme != "http" {
-		return Config{}, fmt.Errorf("MINIRAIL_SCHEME must be http or https, got %q", config.Scheme)
-	}
+
 	return config, nil
+}
+
+func getOrDefault(getenv func(string) string, key, defaultValue string) string {
+	if value := getenv(key); value != "" {
+		return value
+	}
+	return defaultValue
+}
+
+var (
+	ErrNotFound    = errors.New("app not found")
+	ErrExists      = errors.New("app already exists")
+	ErrNotDeployed = errors.New("app not yet deployed")
+)
+
+// Host constructs the full hostname for an app.
+func Host(name, domain string) string {
+	return name + "." + domain
 }
