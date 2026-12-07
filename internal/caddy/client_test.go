@@ -28,7 +28,7 @@ func TestAddRoute(t *testing.T) {
 	var capturedRoute map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "POST" && r.URL.Path == "/config/apps/http/servers/minirail/routes/-" {
+		if r.Method == "POST" && r.URL.Path == "/config/apps/http/servers/srv0/routes/-" {
 			routeAdded = true
 			json.NewDecoder(r.Body).Decode(&capturedRoute)
 			w.WriteHeader(http.StatusOK)
@@ -102,7 +102,7 @@ func TestRemoveRoute(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callCount++
 
-		if r.Method == "GET" && r.URL.Path == "/config/apps/http/servers/minirail/routes" {
+		if r.Method == "GET" && r.URL.Path == "/config/apps/http/servers/srv0/routes" {
 			// Return mock routes
 			routes := []map[string]interface{}{
 				{
@@ -119,7 +119,7 @@ func TestRemoveRoute(t *testing.T) {
 				},
 			}
 			json.NewEncoder(w).Encode(routes)
-		} else if r.Method == "DELETE" && r.URL.Path == "/config/apps/http/servers/minirail/routes/1" {
+		} else if r.Method == "DELETE" && r.URL.Path == "/config/apps/http/servers/srv0/routes/1" {
 			routeIndex = 1
 			w.WriteHeader(http.StatusOK)
 		} else {
