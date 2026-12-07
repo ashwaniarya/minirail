@@ -1,0 +1,21 @@
+{
+    admin :2019
+    auto_https off
+    local_certs
+}
+
+# Console
+console.localhost {
+    reverse_proxy host.docker.internal:8080
+}
+
+# Apps will be added dynamically by minirail
+# Example: app.localhost -> container IP
+
+*.localhost {
+    reverse_proxy host.docker.internal:8080
+}
+
+:80 {
+    respond "minirail local - no app mapped" 404
+}
