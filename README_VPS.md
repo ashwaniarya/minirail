@@ -2,11 +2,7 @@
 
 A lightweight Railway-style hosting platform that runs on a single VPS. Push to GitHub, and minirail builds and deploys your app with automatic HTTPS.
 
-**🎯 Supported Platforms:**
-- **Oracle Cloud Always Free** ⭐ (4 OCPU ARM64 / 24 GB / 200 GB) - **$0/month** forever - [Setup Guide](README_ORACLE.md)
-- **OVHcloud VPS-2** (4 vCore x86_64 / 8 GB / 75 GB) - ~$11/month
-- **Any Ubuntu 22.04+ VPS** with Docker support
-
+**🎯 Target:** OVHcloud VPS-2 (4 vCore / 8 GB / 75 GB) or similar Ubuntu VPS  
 **🐧 OS:** Ubuntu 22.04+  
 **📦 Stack:** Docker Engine + Caddy + PostgreSQL  
 **🏗️ Architectures:** x86_64 (amd64) and ARM64 (aarch64)  
