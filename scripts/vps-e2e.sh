@@ -58,7 +58,14 @@ trap cleanup_note EXIT
 
 say "Stopping a previous local stack so ports 80 and ${postgres_port} are free"
 docker compose -f "$root/docker-compose.local.yml" down --remove-orphans >/dev/null 2>&1 || true
+# Leftover app containers keep the minirail network alive and block compose.
+mapfile -t stale < <(docker ps -aq --filter network=minirail)
+if ((${#stale[@]})); then
+    docker rm -f "${stale[@]}" >/dev/null
+fi
 docker rm -f minirail-caddy minirail-postgres minirail-caddy-local minirail-postgres-local >/dev/null 2>&1 || true
+# A reused Postgres volume keeps the first password. This run generates a new one.
+docker volume rm minirail-platform_pg_data minirail-platform_caddy_data minirail-platform_caddy_config >/dev/null 2>&1 || true
 if [[ -f "$work/minirail.pid" ]]; then
     kill "$(cat "$work/minirail.pid")" 2>/dev/null || true
 fi
@@ -105,8 +112,10 @@ docker network rm minirail-caddy-admin >/dev/null 2>&1 || true
 say "Starting Caddy and Postgres from bootstrap/platform.compose.yml"
 docker compose --env-file "$work/compose.env" -f "$root/bootstrap/platform.compose.yml" up -d
 
-wait_until "postgres healthy" 30 \
-    docker inspect -f '{{.State.Health.Status}}' minirail-postgres | grep -qx healthy
+postgres_healthy() {
+    [[ "$(docker inspect -f '{{.State.Health.Status}}' minirail-postgres 2>/dev/null || true)" == "healthy" ]]
+}
+wait_until "postgres healthy" 30 postgres_healthy
 wait_until "caddy admin" 30 \
     curl -sf "http://${caddy_admin_ip}:2019/config/" -o /dev/null
 
@@ -162,8 +171,15 @@ wait_until "app route" 150 route_ok
 say "OK: route returned Hello from minirail"
 
 say "Attaching Postgres"
-curl -sf -o /dev/null -u "${admin_user}:${admin_pass}" \
-    -X POST "http://127.0.0.1:${minirail_port}/apps/${app_name}/attach/postgres"
+attach_code="$(curl -s -o /dev/null -w '%{http_code}' -u "${admin_user}:${admin_pass}" \
+    -X POST "http://127.0.0.1:${minirail_port}/apps/${app_name}/attach/postgres")"
+if [[ "$attach_code" != "303" ]]; then
+    say "FAIL: attach postgres returned HTTP ${attach_code}"
+    if [[ -f "$work/minirail.log" ]]; then
+        sed "s/$(cat "$work/pg-password")/[redacted]/g" "$work/minirail.log" | tail -20
+    fi
+    exit 1
+fi
 
 db_ok() {
     curl -sf -H "Host: ${app_name}.localhost" http://127.0.0.1/db | grep -qx "DATABASE_URL set"
