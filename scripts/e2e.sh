@@ -122,14 +122,19 @@ if docker ps | grep -q "minirail-$APP_NAME-web"; then
   exit 1
 fi
 
-# Verify the route is gone and the app is no longer served.
+# Verify the route is gone and the catch-all answers instead.
 echo "✓ Verifying route removed..."
 if curl -s http://localhost:2019/config/apps/http/servers/srv0/routes | grep -q "minirail-$APP_NAME"; then
   echo "❌ Caddy route still present after delete"
   exit 1
 fi
-if curl -s -H "Host: $APP_NAME.localhost" http://localhost/ | grep -q "Hello from minirail"; then
+delete_body=$(curl -s -H "Host: $APP_NAME.localhost" http://localhost/)
+if echo "$delete_body" | grep -q "Hello from minirail"; then
   echo "❌ App still served after delete"
+  exit 1
+fi
+if ! echo "$delete_body" | grep -q "No app found"; then
+  echo "❌ Catch-all did not answer after delete: $delete_body"
   exit 1
 fi
 

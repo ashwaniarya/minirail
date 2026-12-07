@@ -179,7 +179,9 @@ install_caddy() {
 # Import app-specific configs
 import /etc/caddy/conf.d/*.caddy
 
-# Default response for unmapped domains
+# Catch-all for unmapped domains. minirail's admin API rewrites the route
+# list so each app route is placed before this one. A route appended after
+# it would never match.
 :80, :443 {
     respond "minirail - no app mapped to this domain" 404
 }
