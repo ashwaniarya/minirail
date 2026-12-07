@@ -9,7 +9,8 @@ ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASS="${ADMIN_PASS:-admin}"
 APP_NAME="${APP_NAME:-e2e-test}"
 APP_REPO="${APP_REPO:-https://github.com/ashwaniarya/minirail}"
-APP_BRANCH="${APP_BRANCH:-main}"
+# Default to PR branch which has examples/hello-node
+APP_BRANCH="${APP_BRANCH:-cursor/vps-docker-caddy-rewrite-2d93}"
 APP_ROOT="${APP_ROOT:-examples/hello-node}"
 
 echo "🧪 minirail E2E Test"

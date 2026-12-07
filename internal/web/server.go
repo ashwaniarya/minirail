@@ -244,15 +244,21 @@ func (s *Server) saveEnv(ctx context.Context, app apps.App) error {
 }
 
 func (s *Server) deploy(ctx context.Context, app apps.App) error {
+	log.Printf("Starting deploy for %s (repo: %s, branch: %s)", app.Name, app.Repo, app.Branch)
+	
 	// Resolve branch to SHA
 	resolveSHA := build.LsRemote(s.Config.GitHubToken)
 	sha, err := resolveSHA(ctx, app.Repo, app.Branch)
 	if err != nil {
+		log.Printf("Failed to resolve branch %s: %v", app.Branch, err)
 		return fmt.Errorf("resolve branch: %w", err)
 	}
+	
+	log.Printf("Resolved %s to SHA %s", app.Branch, sha[:7])
 
 	// Trigger build
 	if err := s.Builder.TriggerBuild(ctx, app, sha); err != nil {
+		log.Printf("Failed to trigger build: %v", err)
 		return fmt.Errorf("trigger build: %w", err)
 	}
 
@@ -265,9 +271,11 @@ func (s *Server) deploy(ctx context.Context, app apps.App) error {
 	for {
 		select {
 		case <-ctx.Done():
+			log.Printf("Deploy cancelled: %v", ctx.Err())
 			return ctx.Err()
 		case <-timeout:
-			return fmt.Errorf("build timeout")
+			log.Printf("Build timeout for %s@%s", app.Name, sha[:7])
+			return fmt.Errorf("build timeout after 5 minutes")
 		case <-ticker.C:
 			record := s.Builder.GetBuildStatus(app.Name, sha)
 			if record == nil {
@@ -276,9 +284,17 @@ func (s *Server) deploy(ctx context.Context, app apps.App) error {
 
 			switch record.Status {
 			case build.StatusSucceeded:
+				log.Printf("Build succeeded for %s@%s, deploying...", app.Name, sha[:7])
 				// Deploy the built image
-				return s.deployImage(ctx, app, record.ImageRef, sha)
+				err := s.deployImage(ctx, app, record.ImageRef, sha)
+				if err != nil {
+					log.Printf("Deploy failed: %v", err)
+				} else {
+					log.Printf("Deploy succeeded for %s", app.Name)
+				}
+				return err
 			case build.StatusFailed:
+				log.Printf("Build failed for %s@%s: %s", app.Name, sha[:7], record.Error)
 				return fmt.Errorf("build failed: %s", record.Error)
 			}
 		}
@@ -286,22 +302,30 @@ func (s *Server) deploy(ctx context.Context, app apps.App) error {
 }
 
 func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha string) error {
+	log.Printf("Deploying image %s for %s", imageRef, app.Name)
+	
 	env, err := s.Store.GetEnv(app.Name)
 	if err != nil {
-		return err
+		return fmt.Errorf("get env: %w", err)
 	}
 
 	// Create/update container
+	log.Printf("Creating container for %s", app.Name)
 	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, sha, env)
 	if err != nil {
 		return fmt.Errorf("create container: %w", err)
 	}
+	
+	log.Printf("Container created successfully")
 
 	// Update Caddy route for web apps using stable container name
 	if app.Type == apps.Web {
 		containerName := fmt.Sprintf("minirail-%s-web", app.Name)
+		log.Printf("Adding Caddy route for %s -> %s:%d", app.Name, containerName, app.Port)
 		if err := s.CaddyClient.AddRoute(ctx, app, s.Config.Domain, containerName, app.Port); err != nil {
 			log.Printf("Warning: failed to update Caddy route: %v", err)
+		} else {
+			log.Printf("Caddy route added successfully")
 		}
 	}
 

@@ -213,7 +213,16 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 
 func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir string) (string, error) {
 	contextDir := filepath.Join(workDir, "repo", app.Root)
-	imageTag := fmt.Sprintf("%s/%s:%s", b.Registry, app.Name, sha)
+	
+	// For local mode (localhost:5000), don't use registry prefix to avoid conflicts with AirPlay etc.
+	// The image stays local and doesn't need push/pull
+	var imageTag string
+	useRegistry := b.Registry != "" && b.Registry != "localhost:5000"
+	if useRegistry {
+		imageTag = fmt.Sprintf("%s/%s:%s", b.Registry, app.Name, sha)
+	} else {
+		imageTag = fmt.Sprintf("minirail/%s:%s", app.Name, sha)
+	}
 
 	// Check for Dockerfile
 	dockerfilePath := filepath.Join(contextDir, "Dockerfile")
@@ -222,6 +231,7 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 	}
 
 	// Build image using Docker CLI
+	log.Printf("Building image %s from %s", imageTag, contextDir)
 	cmd := exec.CommandContext(ctx, "docker", "build",
 		"-t", imageTag,
 		"-f", dockerfilePath,
@@ -235,8 +245,10 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 		return "", fmt.Errorf("docker build: %w", err)
 	}
 
-	// Push to registry if not localhost
-	if b.Registry != "" && b.Registry != "localhost:5000" {
+	// Push to registry only if not local mode
+	if useRegistry {
+		log.Printf("Pushing image to registry %s", b.Registry)
+		
 		// Login to registry
 		if b.RegistryUser != "" && b.RegistryPass != "" {
 			loginCmd := exec.CommandContext(ctx, "docker", "login",
@@ -257,6 +269,10 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 		if err := pushCmd.Run(); err != nil {
 			return "", fmt.Errorf("docker push: %w", err)
 		}
+		
+		log.Printf("Image pushed successfully")
+	} else {
+		log.Printf("Local mode: skipping registry push (image stays local)")
 	}
 
 	return imageTag, nil
