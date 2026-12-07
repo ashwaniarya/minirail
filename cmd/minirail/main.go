@@ -41,11 +41,13 @@ func run() error {
 	}
 
 	// Initialize Docker CLI manager
+	usePublishedPorts := os.Getenv("USE_PUBLISHED_PORTS") == "true"
 	dockerCLI, err := docker.NewCLI(
 		config.Registry,
 		config.RegistryUser,
 		config.RegistryPass,
 		config.PGAdminURL,
+		usePublishedPorts,
 	)
 	if err != nil {
 		return err

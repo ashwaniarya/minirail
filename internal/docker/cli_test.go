@@ -59,7 +59,7 @@ func TestCreateContainerCommandBuilding(t *testing.T) {
 		t.Skip("Skipping Docker integration test (set TEST_DOCKER_INTEGRATION=1 to run)")
 	}
 
-	cli, err := NewCLI("localhost:5000", "", "", "")
+	cli, err := NewCLI("localhost:5000", "", "", "", false)
 	if err != nil {
 		t.Fatalf("NewCLI: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestListAppContainersEmptyResult(t *testing.T) {
 		t.Skip("Skipping Docker integration test")
 	}
 
-	cli, err := NewCLI("localhost:5000", "", "", "")
+	cli, err := NewCLI("localhost:5000", "", "", "", false)
 	if err != nil {
 		t.Fatalf("NewCLI: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestNetworkCreation(t *testing.T) {
 		t.Skip("Skipping Docker integration test")
 	}
 
-	_, err := NewCLI("localhost:5000", "", "", "")
+	_, err := NewCLI("localhost:5000", "", "", "", false)
 	if err != nil {
 		t.Fatalf("NewCLI: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestGetContainerIPFormat(t *testing.T) {
 		t.Skip("Skipping Docker integration test")
 	}
 
-	cli, err := NewCLI("localhost:5000", "", "", "")
+	cli, err := NewCLI("localhost:5000", "", "", "", false)
 	if err != nil {
 		t.Fatalf("NewCLI: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestRemoveContainerIdempotent(t *testing.T) {
 		t.Skip("Skipping Docker integration test")
 	}
 
-	cli, err := NewCLI("localhost:5000", "", "", "")
+	cli, err := NewCLI("localhost:5000", "", "", "", false)
 	if err != nil {
 		t.Fatalf("NewCLI: %v", err)
 	}

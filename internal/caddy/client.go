@@ -38,8 +38,8 @@ func NewClient(adminURL string) *Client {
 	}
 }
 
-// AddRoute adds a reverse proxy route for an app.
-func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, containerIP string, port int) error {
+// AddRoute adds a reverse proxy route for an app using container name.
+func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, containerName string, port int) error {
 	if app.Type != apps.Web {
 		return fmt.Errorf("only web apps get routes")
 	}
@@ -58,7 +58,7 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 				"handler": "reverse_proxy",
 				"upstreams": []map[string]interface{}{
 					{
-						"dial": fmt.Sprintf("%s:%d", containerIP, port),
+						"dial": fmt.Sprintf("%s:%d", containerName, port),
 					},
 				},
 				"headers": map[string]interface{}{

@@ -291,19 +291,15 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 	}
 
 	// Create/update container
-	containerID, err := s.DockerCLI.CreateContainer(ctx, app, imageRef, sha, env)
+	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, sha, env)
 	if err != nil {
 		return fmt.Errorf("create container: %w", err)
 	}
 
-	// Update Caddy route for web apps
+	// Update Caddy route for web apps using stable container name
 	if app.Type == apps.Web {
-		containerIP, err := s.DockerCLI.GetContainerIP(ctx, containerID)
-		if err != nil {
-			return fmt.Errorf("get container IP: %w", err)
-		}
-
-		if err := s.CaddyClient.AddRoute(ctx, app, s.Config.Domain, containerIP, app.Port); err != nil {
+		containerName := fmt.Sprintf("minirail-%s-web", app.Name)
+		if err := s.CaddyClient.AddRoute(ctx, app, s.Config.Domain, containerName, app.Port); err != nil {
 			log.Printf("Warning: failed to update Caddy route: %v", err)
 		}
 	}

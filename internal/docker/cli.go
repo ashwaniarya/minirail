@@ -20,14 +20,15 @@ const (
 
 // CLI manages Docker containers using the docker CLI.
 type CLI struct {
-	Registry     string
-	RegistryUser string
-	RegistryPass string
-	PostgresURL  string
+	Registry          string
+	RegistryUser      string
+	RegistryPass      string
+	PostgresURL       string
+	UsePublishedPorts bool
 }
 
 // NewCLI creates a Docker CLI manager.
-func NewCLI(registry, registryUser, registryPass, pgURL string) (*CLI, error) {
+func NewCLI(registry, registryUser, registryPass, pgURL string, usePublishedPorts bool) (*CLI, error) {
 	// Ensure minirail network exists
 	cmd := exec.Command("docker", "network", "inspect", NetworkName)
 	if err := cmd.Run(); err != nil {
@@ -39,10 +40,11 @@ func NewCLI(registry, registryUser, registryPass, pgURL string) (*CLI, error) {
 	}
 
 	return &CLI{
-		Registry:     registry,
-		RegistryUser: registryUser,
-		RegistryPass: registryPass,
-		PostgresURL:  pgURL,
+		Registry:          registry,
+		RegistryUser:      registryUser,
+		RegistryPass:      registryPass,
+		PostgresURL:       pgURL,
+		UsePublishedPorts: usePublishedPorts,
 	}, nil
 }
 
@@ -76,8 +78,9 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
 	}
 
-	// Expose port for web apps
-	if app.Type == apps.Web {
+	// Expose port for web apps (only if USE_PUBLISHED_PORTS is set)
+	// Default: containers use Docker network with stable names
+	if app.Type == apps.Web && c.UsePublishedPorts {
 		args = append(args, "-p", fmt.Sprintf("0.0.0.0::%d", app.Port))
 	}
 

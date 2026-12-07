@@ -41,14 +41,15 @@ graph TB
 
 What actually works and is tested:
 
-- **App types**: web only (public HTTPS URL)
+- **App types**: web (public HTTPS URL), worker (background process), cron (scheduled task with run-now button)
 - **Builds**: Docker build from your Dockerfile (Railpack auto-detect not yet implemented)
 - **Deploy**: GitHub push webhook (HMAC-verified) or manual Deploy button
 - **Databases**: Postgres container, one database per app, `DATABASE_URL` injected
-- **Dashboard**: Create apps, set env vars, deploy, view logs, delete apps
-- **Auth**: Basic HTTP auth with one admin password
-- **Domains**: Automatic subdomain routing via Caddy (`app-name.yourdomain.com`)
+- **Dashboard**: Create apps, set env vars, deploy, run cron jobs, view logs, delete apps
+- **Auth**: Basic HTTP auth with admin password
+- **Domains**: Automatic subdomain routing via Caddy (app-name.yourdomain.com)
 - **HTTPS**: Automatic certificates via Caddy (Let's Encrypt)
+- **Networking**: Apps use Docker bridge network with stable container names, Caddy routes updated automatically
 
 ## Quick Start Locally
 
@@ -63,7 +64,8 @@ cd minirail
 ./run-local.sh
 
 # Open dashboard
-# http://console.localhost (login: admin/admin)
+# http://console.localhost
+# Default credentials: admin / admin (local dev only)
 
 # Deploy sample app
 # In dashboard: click "New App"
@@ -119,7 +121,7 @@ The bootstrap script:
 - Builds minirail from source
 - Sets up Postgres and Caddy containers
 - Creates systemd service
-- Generates random admin password (saved to `/opt/minirail/.env`)
+- **Generates random admin password** (saved to `/opt/minirail/.env`)
 
 **Get admin password:**
 ```bash
@@ -195,9 +197,9 @@ In your GitHub repo:
 
 Now every push to the configured branch triggers a build and deploy.
 
-### Cron Jobs (Future)
+### Cron Jobs
 
-Not yet implemented. Use external cron service or systemd timers to hit your app endpoint.
+Create a cron-type app and click "Run now" button in the dashboard to execute it on demand. Scheduled execution (recurring cron) requires schedule configuration.
 
 ## Testing
 
@@ -224,11 +226,10 @@ Honest list of what is not yet implemented or has constraints:
 
 **Not Implemented:**
 - **Railpack auto-detect**: Must provide Dockerfile (no automatic language detection)
-- **Worker and cron apps**: Only web apps supported (workers and scheduled tasks planned)
+- **Scheduled cron**: Manual run-now works, but recurring schedules not yet implemented
 - **Valkey/Redis**: Dropped from initial version (Postgres only)
 - **Build caching**: Each build is from scratch (no layer caching between deploys)
 - **Log streaming**: View logs only via `docker logs` on server (no live dashboard streaming)
-- **Resource limits**: No CPU/memory limits set (apps share host resources)
 - **Metrics and monitoring**: No built-in metrics (use external APM)
 - **Multi-region**: Single VPS only (no distributed setup)
 - **High availability**: No redundancy (single point of failure)
@@ -236,8 +237,8 @@ Honest list of what is not yet implemented or has constraints:
 
 **Current Design Constraints:**
 - **Single host**: All containers run on one VPS (vertical scaling only)
-- **Published ports**: Each app gets random published port (required for current Caddy integration)
-- **Manual Caddy updates**: Redeploy requires Caddy route update via admin API
+- **Docker networking**: Containers use minirail bridge network with stable names, Caddy routes to container:port automatically. For VMs with broken bridge networking, set `USE_PUBLISHED_PORTS=true` to fall back to published ports via host.docker.internal
+- **Resource limits**: Basic limits set (512M memory, 0.1 CPU per container) but can be adjusted
 - **No secrets management**: Environment variables stored in plain JSON files
 - **Basic auth only**: One admin password for entire dashboard (no user accounts)
 
@@ -276,7 +277,7 @@ This is a learning project and personal tool. Feel free to fork and adapt to you
 
 **Why minirail?**
 
-Railway is excellent but costs add up for hobby projects. This gives you the same workflow on your own $5/month VPS. Perfect for personal projects, demos, and learning Docker deployment patterns.
+Railway is excellent for production, but for hobby projects and learning, running your own deployment platform on a VPS gives you full control and understanding of the stack. Perfect for personal projects, demos, staging environments, and learning Docker deployment patterns.
 
 **Tech Stack:**
 - Go 1.26 (web server + Docker client)
