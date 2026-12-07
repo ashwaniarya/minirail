@@ -45,27 +45,29 @@ curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/new" \
   -d "type=web" \
   -d "port=8080" > /dev/null
 
-# Deploy
+# Deploy (returns immediately, runs in background)
 echo "✓ Deploying app..."
-curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy" > /dev/null &
-DEPLOY_PID=$!
+curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy" > /dev/null
 
-# Wait for deploy (max 120s for build)
-echo "  Waiting for build..."
-for i in {1..120}; do
+# Wait for deploy (max 180s for slow clone + build)
+echo "  Waiting for container..."
+for i in {1..180}; do
   if docker ps | grep -q "minirail-$APP_NAME-web"; then
-    echo "  Build complete (${i}s)"
+    echo "  Container created (${i}s)"
     break
   fi
   sleep 1
-  if [ $i -eq 120 ]; then
-    echo "❌ Build timeout"
+  if [ $i -eq 180 ]; then
+    echo "❌ Deploy timeout after 180s"
+    echo ""
+    echo "Debug: Check minirail logs for errors"
     exit 1
   fi
 done
 
-# Wait a bit for Caddy route to be added
-sleep 3
+# Wait for container to be fully ready
+echo "  Waiting for container to be ready..."
+sleep 5
 
 # Test Caddy routing by container name (the real default mode)
 echo "✓ Testing Caddy routing (container name)..."

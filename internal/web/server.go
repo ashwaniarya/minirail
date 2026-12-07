@@ -70,7 +70,7 @@ func (s *Server) Handler() http.Handler {
 	dashboard.HandleFunc("POST /apps/new", s.create)
 	dashboard.HandleFunc("GET /apps/{name}", s.detail)
 	dashboard.HandleFunc("POST /apps/{name}/env", s.appAction(s.saveEnv))
-	dashboard.HandleFunc("POST /apps/{name}/deploy", s.appAction(s.deploy))
+	dashboard.HandleFunc("POST /apps/{name}/deploy", s.deployHandler)
 	dashboard.HandleFunc("POST /apps/{name}/run", s.appAction(s.runCronNow))
 	dashboard.HandleFunc("POST /apps/{name}/delete", s.remove)
 	dashboard.HandleFunc("GET /apps/{name}/logs", s.logs)
@@ -243,7 +243,30 @@ func (s *Server) saveEnv(ctx context.Context, app apps.App) error {
 	return nil
 }
 
-func (s *Server) deploy(ctx context.Context, app apps.App) error {
+// deployHandler handles deploy requests by starting background deploy
+func (s *Server) deployHandler(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	
+	app, err := s.Store.GetApp(name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	
+	log.Printf("Deploy requested for %s", app.Name)
+	
+	// Start deploy in background (not bound to HTTP request context)
+	go s.deployBackground(app)
+	
+	// Return immediately
+	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
+}
+
+func (s *Server) deployBackground(app apps.App) {
+	// Use background context with generous timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	
 	log.Printf("Starting deploy for %s (repo: %s, branch: %s)", app.Name, app.Repo, app.Branch)
 	
 	// Resolve branch to SHA
@@ -251,31 +274,34 @@ func (s *Server) deploy(ctx context.Context, app apps.App) error {
 	sha, err := resolveSHA(ctx, app.Repo, app.Branch)
 	if err != nil {
 		log.Printf("Failed to resolve branch %s: %v", app.Branch, err)
-		return fmt.Errorf("resolve branch: %w", err)
+		return
 	}
 	
 	log.Printf("Resolved %s to SHA %s", app.Branch, sha[:7])
+	
+	s.deployBackgroundWithSHA(app, sha)
+}
+
+func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
+	// Use background context with generous timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 
 	// Trigger build
 	if err := s.Builder.TriggerBuild(ctx, app, sha); err != nil {
 		log.Printf("Failed to trigger build: %v", err)
-		return fmt.Errorf("trigger build: %w", err)
+		return
 	}
 
-	// Wait for build to complete (with timeout)
+	// Wait for build to complete
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-
-	timeout := time.After(5 * time.Minute)
 
 	for {
 		select {
 		case <-ctx.Done():
 			log.Printf("Deploy cancelled: %v", ctx.Err())
-			return ctx.Err()
-		case <-timeout:
-			log.Printf("Build timeout for %s@%s", app.Name, sha[:7])
-			return fmt.Errorf("build timeout after 5 minutes")
+			return
 		case <-ticker.C:
 			record := s.Builder.GetBuildStatus(app.Name, sha)
 			if record == nil {
@@ -286,16 +312,15 @@ func (s *Server) deploy(ctx context.Context, app apps.App) error {
 			case build.StatusSucceeded:
 				log.Printf("Build succeeded for %s@%s, deploying...", app.Name, sha[:7])
 				// Deploy the built image
-				err := s.deployImage(ctx, app, record.ImageRef, sha)
-				if err != nil {
+				if err := s.deployImage(ctx, app, record.ImageRef, sha); err != nil {
 					log.Printf("Deploy failed: %v", err)
 				} else {
 					log.Printf("Deploy succeeded for %s", app.Name)
 				}
-				return err
+				return
 			case build.StatusFailed:
 				log.Printf("Build failed for %s@%s: %s", app.Name, sha[:7], record.Error)
-				return fmt.Errorf("build failed: %s", record.Error)
+				return
 			}
 		}
 	}
@@ -457,9 +482,6 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 
 	repo := apps.NormalizeRepo(event.Repository.HTMLURL)
 	matched := 0
-	var errs []error
-
-	ctx := context.Background()
 
 	for _, app := range allApps {
 		if app.Repo != repo || app.Branch != branch {
@@ -467,13 +489,10 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		}
 		matched++
 
-		if err := s.Builder.TriggerBuild(ctx, app, event.After); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", app.Name, err))
-		}
-	}
-
-	if len(errs) > 0 {
-		log.Printf("webhook: errors triggering builds: %v", errs)
+		log.Printf("webhook: deploying %s from push to %s@%s", app.Name, branch, event.After[:7])
+		
+		// Start deploy in background
+		go s.deployBackgroundWithSHA(app, event.After)
 	}
 
 	if matched == 0 {
