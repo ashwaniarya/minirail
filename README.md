@@ -85,7 +85,7 @@ The script creates `.env.local` and starts Postgres, Caddy, and the minirail con
 
 `MINIRAIL_PORT` is the console port. The script writes it to `.env.local` (`ADDR`), gives it to Caddy as the `console.localhost` upstream, and `scripts/e2e.sh` reads the same value. You do not set `ADDR` or `MINIRAIL_URL` yourself.
 
-Before it starts anything, the script checks that these host ports are free. If one is taken, it stops and names the variable to change:
+Before it starts anything, the script checks that these host ports are free. If one is taken, it stops and names the variable to change. A non-root permission error on port 80 is not "in use": on a Mac that bind fails even when nothing is listening, and Docker Desktop can still publish 80. A real listener, such as Cursor on `127.0.0.1:8080`, still stops the script.
 
 | Port | Variable | Default |
 |------|----------|---------|

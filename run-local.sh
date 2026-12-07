@@ -16,22 +16,10 @@ default_caddy_admin_port=2019
 
 # port_is_busy reports whether something is already listening on 127.0.0.1.
 # Cursor on a Mac binds 127.0.0.1 only, so a 0.0.0.0 probe can miss it.
+# A non-root bind of port 80 raises EACCES on macOS. That is not "in use".
+script_dir="$(cd "$(dirname "$0")" && pwd)"
 port_is_busy() {
-    local port="$1"
-    python3 - "$port" <<'PY'
-import socket
-import sys
-
-port = int(sys.argv[1])
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    sock.bind(("127.0.0.1", port))
-except OSError:
-    sys.exit(0)
-finally:
-    sock.close()
-sys.exit(1)
-PY
+    python3 "$script_dir/scripts/port_is_busy.py" "$1"
 }
 
 # require_free_port stops the script when a host port is taken.

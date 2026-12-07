@@ -20,3 +20,7 @@ minirail
 
 # Logs
 *.log
+
+# Python probe tests
+__pycache__/
+*.pyc

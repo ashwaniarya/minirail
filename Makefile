@@ -7,6 +7,7 @@ local_tf = docker run --rm -i --network k3d-minirail -v "$(CURDIR)":/work -w /wo
 .PHONY: check up image smoke down local-up local-image local-smoke local-down
 
 check:
+	python3 scripts/port_is_busy_test.py
 	go vet ./...
 	go test ./...
 	docker run --rm -v "$(CURDIR)":/work -w /work $(TF_IMAGE) fmt -check -recursive infra
