@@ -12,11 +12,11 @@ import (
 
 	"minirail/internal/apps"
 	"minirail/internal/build"
+	"minirail/internal/caddy"
+	"minirail/internal/docker"
 	"minirail/internal/pg"
+	"minirail/internal/storage"
 	"minirail/internal/web"
-
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 func main() {
@@ -30,36 +30,82 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	restConfig, err := rest.InClusterConfig()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Initialize storage
+	store, err := storage.NewFileStore(config.DataDir)
 	if err != nil {
 		return err
 	}
-	client, err := kubernetes.NewForConfig(restConfig)
+
+	// Initialize Docker CLI manager
+	dockerCLI, err := docker.NewCLI(
+		config.Registry,
+		config.RegistryUser,
+		config.RegistryPass,
+		config.PGAdminURL,
+	)
 	if err != nil {
 		return err
 	}
-	store := &apps.Store{Client: client, Config: config}
-	builder := &build.Builder{Client: client, Config: config, Store: store, ResolveHead: build.LsRemote(config.GitHubToken)}
-	server := &web.Server{Config: config, Store: store, Builder: builder}
+
+	// Initialize Caddy client
+	caddyClient := caddy.NewClient(config.CaddyAdminURL)
+
+	// Check Caddy health
+	if err := caddyClient.Health(ctx); err != nil {
+		log.Printf("Warning: Caddy health check failed: %v", err)
+	}
+
+	// Initialize builder
+	buildDir := "/var/lib/minirail/builds"
+	builder, err := build.NewBuilder(
+		config.GitHubToken,
+		config.Registry,
+		config.RegistryUser,
+		config.RegistryPass,
+		buildDir,
+	)
+	if err != nil {
+		return err
+	}
+
+	// Initialize web server
+	server := &web.Server{
+		Config:      config,
+		Store:       store,
+		Builder:     builder,
+		DockerCLI:   dockerCLI,
+		CaddyClient: caddyClient,
+	}
+
 	if config.PGAdminURL != "" {
 		server.Provision = pg.Provisioner{AdminURL: config.PGAdminURL}.Provision
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go builder.Run(ctx, 10*time.Second)
+	// Start HTTP server
+	httpServer := &http.Server{
+		Addr:              config.Addr,
+		Handler:           server.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
-	// No WriteTimeout: the log stream stays open while it follows a pod.
-	httpServer := &http.Server{Addr: config.Addr, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		httpServer.Shutdown(shutdownCtx)
 	}()
+
 	log.Printf("minirail listening on %s", config.Addr)
+	log.Printf("Domain: %s", config.Domain)
+	log.Printf("Registry: %s", config.Registry)
+
 	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+
 	return nil
 }

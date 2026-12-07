@@ -1,0 +1,220 @@
+package docker
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"minirail/internal/apps"
+)
+
+const (
+	LabelManagedBy = "minirail.managed"
+	LabelApp       = "minirail.app"
+	LabelType      = "minirail.type"
+	LabelSHA       = "minirail.sha"
+	NetworkName    = "minirail"
+)
+
+// CLI manages Docker containers using the docker CLI.
+type CLI struct {
+	Registry     string
+	RegistryUser string
+	RegistryPass string
+	PostgresURL  string
+}
+
+// NewCLI creates a Docker CLI manager.
+func NewCLI(registry, registryUser, registryPass, pgURL string) (*CLI, error) {
+	// Ensure minirail network exists
+	cmd := exec.Command("docker", "network", "inspect", NetworkName)
+	if err := cmd.Run(); err != nil {
+		// Create network
+		cmd = exec.Command("docker", "network", "create", NetworkName)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("create network: %w: %s", err, output)
+		}
+	}
+
+	return &CLI{
+		Registry:     registry,
+		RegistryUser: registryUser,
+		RegistryPass: registryPass,
+		PostgresURL:  pgURL,
+	}, nil
+}
+
+// CreateContainer creates and starts a container for the app.
+func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deployedSHA string, env map[string]string) (string, error) {
+	containerName := containerName(app.Name, app.Type)
+
+	// Remove existing container if present
+	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerName)
+	cmd.Run() // Ignore error if container doesn't exist
+
+	// Build docker run command
+	args := []string{
+		"run", "-d",
+		"--name", containerName,
+		"--network", NetworkName,
+		"--restart", "unless-stopped",
+		"--memory", "512m",
+		"--cpus", "0.1",
+		"--label", fmt.Sprintf("%s=true", LabelManagedBy),
+		"--label", fmt.Sprintf("%s=%s", LabelApp, app.Name),
+		"--label", fmt.Sprintf("%s=%s", LabelType, app.Type),
+		"--label", fmt.Sprintf("%s=%s", LabelSHA, deployedSHA),
+	}
+
+	// Add env vars
+	if app.Type == apps.Web {
+		args = append(args, "-e", fmt.Sprintf("PORT=%d", app.Port))
+	}
+	for k, v := range env {
+		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
+	}
+
+	// Expose port for web apps
+	if app.Type == apps.Web {
+		args = append(args, "-p", fmt.Sprintf("0.0.0.0::%d", app.Port))
+	}
+
+	args = append(args, imageRef)
+
+	cmd = exec.CommandContext(ctx, "docker", args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("docker run: %w: %s", err, output)
+	}
+
+	containerID := strings.TrimSpace(string(output))
+	return containerID, nil
+}
+
+// RemoveContainer stops and removes a container.
+func (c *CLI) RemoveContainer(ctx context.Context, containerID string) error {
+	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerID)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker rm: %w: %s", err, output)
+	}
+	return nil
+}
+
+// ListAppContainers lists all containers for a specific app.
+func (c *CLI) ListAppContainers(ctx context.Context, appName string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "docker", "ps", "-a",
+		"--filter", fmt.Sprintf("label=%s=true", LabelManagedBy),
+		"--filter", fmt.Sprintf("label=%s=%s", LabelApp, appName),
+		"--format", "{{.ID}}",
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("docker ps: %w: %s", err, output)
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		return []string{}, nil
+	}
+
+	return lines, nil
+}
+
+// GetContainerLogs returns logs from a container.
+func (c *CLI) GetContainerLogs(ctx context.Context, containerID string, follow bool) ([]byte, error) {
+	args := []string{"logs"}
+	if follow {
+		args = append(args, "-f")
+	}
+	args = append(args, "--tail", "200", containerID)
+
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("docker logs: %w", err)
+	}
+
+	return output, nil
+}
+
+// DeleteAllAppContainers removes all containers for an app.
+func (c *CLI) DeleteAllAppContainers(ctx context.Context, appName string) error {
+	containers, err := c.ListAppContainers(ctx, appName)
+	if err != nil {
+		return err
+	}
+
+	for _, containerID := range containers {
+		if err := c.RemoveContainer(ctx, containerID); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// GetContainerIP returns the IP address of a container in the minirail network.
+func (c *CLI) GetContainerIP(ctx context.Context, containerID string) (string, error) {
+	cmd := exec.CommandContext(ctx, "docker", "inspect",
+		"--format", fmt.Sprintf("{{.NetworkSettings.Networks.%s.IPAddress}}", NetworkName),
+		containerID,
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("docker inspect: %w: %s", err, output)
+	}
+
+	ip := strings.TrimSpace(string(output))
+	if ip == "" || ip == "<no value>" {
+		return "", fmt.Errorf("container not in %s network", NetworkName)
+	}
+
+	return ip, nil
+}
+
+// RestartContainer restarts a running container.
+func (c *CLI) RestartContainer(ctx context.Context, containerID string) error {
+	cmd := exec.CommandContext(ctx, "docker", "restart", containerID)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker restart: %w: %s", err, output)
+	}
+	return nil
+}
+
+func containerName(appName string, appType apps.Type) string {
+	return fmt.Sprintf("minirail-%s-%s", appName, appType)
+}
+
+// ParseImageSHA extracts the SHA from an image reference.
+func ParseImageSHA(imageRef string) string {
+	parts := strings.Split(imageRef, ":")
+	if len(parts) < 2 {
+		return ""
+	}
+	return parts[len(parts)-1]
+}
+
+// PullImage pulls a Docker image.
+func (c *CLI) PullImage(ctx context.Context, imageRef string) error {
+	var cmd *exec.Cmd
+
+	// Login if credentials provided
+	if c.RegistryUser != "" && c.RegistryPass != "" {
+		loginCmd := exec.CommandContext(ctx, "docker", "login", "-u", c.RegistryUser, "--password-stdin", c.Registry)
+		loginCmd.Stdin = bytes.NewReader([]byte(c.RegistryPass))
+		if output, err := loginCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("docker login: %w: %s", err, output)
+		}
+	}
+
+	cmd = exec.CommandContext(ctx, "docker", "pull", imageRef)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker pull: %w: %s", err, output)
+	}
+
+	return nil
+}

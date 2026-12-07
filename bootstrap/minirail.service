@@ -1,0 +1,34 @@
+[Unit]
+Description=minirail - Railway-style hosting platform
+After=docker.service caddy.service
+Requires=docker.service
+Wants=caddy.service
+
+[Service]
+Type=simple
+User=minirail
+Group=minirail
+WorkingDirectory=/opt/minirail
+EnvironmentFile=/opt/minirail/.env
+ExecStart=/opt/minirail/bin/minirail
+Restart=always
+RestartSec=5s
+
+# Security
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/minirail /var/lib/minirail /etc/caddy
+
+# Resource limits
+LimitNOFILE=65536
+MemoryMax=1G
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=minirail
+
+[Install]
+WantedBy=multi-user.target
