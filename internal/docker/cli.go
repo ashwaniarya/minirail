@@ -16,6 +16,10 @@ const (
 	LabelType      = "minirail.type"
 	LabelSHA       = "minirail.sha"
 	NetworkName    = "minirail"
+	// DefaultCPULimit is one CPU. 0.1 starves a real app on a small VPS.
+	// APP_CPU_LIMIT overrides it (Docker's --cpus value, for example "0.5" or "2").
+	DefaultCPULimit = "1"
+	defaultMemory   = "512m"
 )
 
 // CLI manages Docker containers using the docker CLI.
@@ -25,6 +29,8 @@ type CLI struct {
 	RegistryPass      string
 	PostgresURL       string
 	UsePublishedPorts bool
+	// CPULimit is the Docker --cpus value for each app container.
+	CPULimit string
 }
 
 // NewCLI creates a Docker CLI manager.
@@ -56,35 +62,7 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerName)
 	cmd.Run() // Ignore error if container doesn't exist
 
-	// Build docker run command
-	args := []string{
-		"run", "-d",
-		"--name", containerName,
-		"--network", NetworkName,
-		"--restart", "unless-stopped",
-		"--memory", "512m",
-		"--cpus", "0.1",
-		"--label", fmt.Sprintf("%s=true", LabelManagedBy),
-		"--label", fmt.Sprintf("%s=%s", LabelApp, app.Name),
-		"--label", fmt.Sprintf("%s=%s", LabelType, app.Type),
-		"--label", fmt.Sprintf("%s=%s", LabelSHA, deployedSHA),
-	}
-
-	// Add env vars
-	if app.Type == apps.Web {
-		args = append(args, "-e", fmt.Sprintf("PORT=%d", app.Port))
-	}
-	for k, v := range env {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
-	}
-
-	// Expose port for web apps (only if USE_PUBLISHED_PORTS is set)
-	// Default: containers use Docker network with stable names
-	if app.Type == apps.Web && c.UsePublishedPorts {
-		args = append(args, "-p", fmt.Sprintf("0.0.0.0::%d", app.Port))
-	}
-
-	args = append(args, imageRef)
+	args := c.containerRunArgs(app, imageRef, deployedSHA, env)
 
 	cmd = exec.CommandContext(ctx, "docker", args...)
 	output, err := cmd.CombinedOutput()
@@ -227,6 +205,39 @@ func (c *CLI) RestartContainer(ctx context.Context, containerID string) error {
 
 func containerName(appName string, appType apps.Type) string {
 	return fmt.Sprintf("minirail-%s-%s", appName, appType)
+}
+
+// containerRunArgs builds the docker run argv for one app container.
+func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env map[string]string) []string {
+	name := containerName(app.Name, app.Type)
+	cpu := c.CPULimit
+	if cpu == "" {
+		cpu = DefaultCPULimit
+	}
+	args := []string{
+		"run", "-d",
+		"--name", name,
+		"--network", NetworkName,
+		"--restart", "unless-stopped",
+		"--memory", defaultMemory,
+		"--cpus", cpu,
+		"--label", fmt.Sprintf("%s=true", LabelManagedBy),
+		"--label", fmt.Sprintf("%s=%s", LabelApp, app.Name),
+		"--label", fmt.Sprintf("%s=%s", LabelType, app.Type),
+		"--label", fmt.Sprintf("%s=%s", LabelSHA, deployedSHA),
+	}
+	if app.Type == apps.Web {
+		args = append(args, "-e", fmt.Sprintf("PORT=%d", app.Port))
+	}
+	for key, value := range env {
+		args = append(args, "-e", fmt.Sprintf("%s=%s", key, value))
+	}
+	// Published ports are only the broken-bridge fallback.
+	// The default path is the container name on the minirail network.
+	if app.Type == apps.Web && c.UsePublishedPorts {
+		args = append(args, "-p", fmt.Sprintf("0.0.0.0::%d", app.Port))
+	}
+	return append(args, imageRef)
 }
 
 // ParseImageSHA extracts the SHA from an image reference.

@@ -8,6 +8,7 @@ local_tf = docker run --rm -i --network k3d-minirail -v "$(CURDIR)":/work -w /wo
 
 check:
 	python3 scripts/port_is_busy_test.py
+	bash scripts/vps_setup_test.sh
 	go vet ./...
 	go test ./...
 	docker run --rm -v "$(CURDIR)":/work -w /work $(TF_IMAGE) fmt -check -recursive infra

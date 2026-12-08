@@ -1,0 +1,17 @@
+# Production Caddyfile. Caddy runs as a container on the minirail network.
+# The admin API binds only the private caddy-admin address. App containers
+# are not on that network. minirail inserts app routes ahead of the catch-all.
+{
+	email {$ACME_EMAIL}
+	admin {$CADDY_ADMIN_IP:172.30.255.2}:2019
+}
+
+console.{$DOMAIN} {
+	reverse_proxy host.docker.internal:{$MINIRAIL_PORT:8080}
+}
+
+# Catch-all for names with no app. Must stay so minirail can place app
+# routes in front of it.
+:443 {
+	respond "minirail: no app mapped to this domain" 404
+}

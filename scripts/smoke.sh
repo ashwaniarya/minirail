@@ -22,9 +22,9 @@ wait_for() {
 	echo "OK: $1 returned '$2'"
 }
 
-console -d name=hello -d repo="$SMOKE_REPO" -d branch=main -d root=examples/hello \
+console -d name=hello -d repo="$SMOKE_REPO" -d branch="${SMOKE_BRANCH:-main}" -d root=examples/hello-node \
 	-d type=web -d port=8080 -d replicas=1 "$CONSOLE_URL/apps/new"
-wait_for "$app_url/" ok
+wait_for "$app_url/" "Hello from minirail"
 
 console -X POST "$CONSOLE_URL/apps/hello/attach/postgres"
 wait_for "$app_url/db" "DATABASE_URL set"
