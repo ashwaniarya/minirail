@@ -48,6 +48,7 @@ What actually works and is tested:
 - **Dashboard**: Create apps, set env vars, deploy, run cron jobs, view logs, delete apps
 - **Auth**: Basic HTTP auth with admin password
 - **Domains**: Automatic subdomain routing via Caddy (app-name.yourdomain.com); optional extra hostnames per web app (for example angel.example.com)
+- **Resources**: per-app memory limit (default 512m, max 8g) and persistent named volumes (`name:/path`, Docker volume `minirail-<app>-<name>`, kept on redeploy and delete)
 - **HTTPS**: Automatic certificates via Caddy (Let's Encrypt)
 - **Networking**: Apps use Docker bridge network with stable container names, Caddy routes updated automatically
 

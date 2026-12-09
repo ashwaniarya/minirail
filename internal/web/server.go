@@ -371,6 +371,7 @@ func (s *Server) Handler() http.Handler {
 	dashboard.HandleFunc("GET /apps/{name}", s.detail)
 	dashboard.HandleFunc("POST /apps/{name}/env", s.saveEnvHandler)
 	dashboard.HandleFunc("POST /apps/{name}/hosts", s.saveHostsHandler)
+	dashboard.HandleFunc("POST /apps/{name}/resources", s.saveResourcesHandler)
 	dashboard.HandleFunc("POST /apps/{name}/deploy", s.deployHandler)
 	dashboard.HandleFunc("POST /apps/{name}/run", s.appAction(s.runCronNow))
 	dashboard.HandleFunc("POST /apps/{name}/delete", s.remove)
@@ -690,6 +691,40 @@ func (s *Server) saveHosts(app apps.App, hosts []string) (apps.App, error) {
 		return app, fmt.Errorf("%w: %v", errBadRequest, err)
 	}
 	return app, s.Store.SaveApp(app)
+}
+
+// saveResourcesHandler stores an app's memory limit and volumes. They apply on
+// the next Deploy or Environment save, which recreate the container.
+func (s *Server) saveResourcesHandler(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := r.ParseForm(); err != nil {
+		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	app, unlock, err := s.lockedApp(ctx, name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer unlock()
+	app.Memory = strings.ToLower(strings.TrimSpace(r.PostFormValue("memory")))
+	app.Volumes = apps.ParseVolumes(r.PostFormValue("volumes"))
+	if err := s.saveResources(app); err != nil {
+		fail(w, err)
+		return
+	}
+	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
+}
+
+func (s *Server) saveResources(app apps.App) error {
+	s.appsMu.Lock()
+	defer s.appsMu.Unlock()
+	if err := s.validateApp(app); err != nil {
+		return fmt.Errorf("%w: %v", errBadRequest, err)
+	}
+	return s.Store.SaveApp(app)
 }
 
 // deployHandler handles deploy requests by starting background deploy
@@ -1189,5 +1224,7 @@ func parseAppForm(r *http.Request) apps.App {
 		Root:     root,
 		Replicas: 1,
 		Hosts:    apps.ParseHosts(r.FormValue("hosts")),
+		Memory:   strings.ToLower(strings.TrimSpace(r.FormValue("memory"))),
+		Volumes:  apps.ParseVolumes(r.FormValue("volumes")),
 	}
 }
