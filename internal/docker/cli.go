@@ -214,17 +214,25 @@ func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env m
 	if cpu == "" {
 		cpu = DefaultCPULimit
 	}
+	memory := app.Memory
+	if memory == "" {
+		memory = defaultMemory
+	}
 	args := []string{
 		"run", "-d",
 		"--name", name,
 		"--network", NetworkName,
 		"--restart", "unless-stopped",
-		"--memory", defaultMemory,
+		"--memory", memory,
 		"--cpus", cpu,
 		"--label", fmt.Sprintf("%s=true", LabelManagedBy),
 		"--label", fmt.Sprintf("%s=%s", LabelApp, app.Name),
 		"--label", fmt.Sprintf("%s=%s", LabelType, app.Type),
 		"--label", fmt.Sprintf("%s=%s", LabelSHA, deployedSHA),
+	}
+	for _, volume := range app.Volumes {
+		name, mountPath, _ := strings.Cut(volume, ":")
+		args = append(args, "-v", apps.VolumeName(app.Name, name)+":"+mountPath)
 	}
 	if app.Type == apps.Web {
 		args = append(args, "-e", fmt.Sprintf("PORT=%d", app.Port))

@@ -205,3 +205,26 @@ func TestRemoveContainerIdempotent(t *testing.T) {
 		t.Logf("RemoveContainer for non-existent container: %v (acceptable)", err)
 	}
 }
+
+func TestContainerRunArgsMemoryAndVolumes(t *testing.T) {
+	app := apps.App{Name: "bot", Type: apps.Web, Port: 5173}
+	args := (&CLI{}).containerRunArgs(app, "minirail/bot:abc", "abc", nil)
+	if got := flagValue(args, "--memory"); got != "512m" {
+		t.Fatalf("default --memory = %q", got)
+	}
+	if flagValue(args, "-v") != "" {
+		t.Fatal("no volumes expected")
+	}
+	app.Memory = "3g"
+	app.Volumes = []string{"data:/data"}
+	args = (&CLI{}).containerRunArgs(app, "minirail/bot:abc", "abc", nil)
+	if got := flagValue(args, "--memory"); got != "3g" {
+		t.Fatalf("--memory = %q", got)
+	}
+	if got := flagValue(args, "-v"); got != "minirail-bot-data:/data" {
+		t.Fatalf("-v = %q", got)
+	}
+	if args[len(args)-1] != "minirail/bot:abc" {
+		t.Fatal("image must stay last")
+	}
+}
