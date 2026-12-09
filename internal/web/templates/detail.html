@@ -5,6 +5,12 @@
 <form class="inline" method="post" action="/apps/{{.App.Name}}/deploy"><button>Deploy branch head</button></form>
 {{if eq .App.Type "cron"}}<form class="inline" method="post" action="/apps/{{.App.Name}}/run"><button>Run now</button></form>{{end}}
 
+{{if eq .App.Type "web"}}<h2>Hostnames</h2>
+<form method="post" action="/apps/{{.App.Name}}/hosts">
+<input name="hosts" size="60" value="{{range $i, $h := .App.Hosts}}{{if $i}}, {{end}}{{$h}}{{end}}" placeholder="extra hostnames, comma separated">
+<button>Save hostnames</button>
+</form>{{end}}
+
 <h2>Environment</h2>
 <form method="post" action="/apps/{{.App.Name}}/env">
 <textarea name="env" rows="8" placeholder="KEY=value">{{.Env}}</textarea>
