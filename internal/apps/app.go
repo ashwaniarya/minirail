@@ -44,6 +44,11 @@ type App struct {
 	DeployedSHA string
 	// Hosts are extra public hostnames that route to this web app, besides <name>.<domain>.
 	Hosts []string
+	// Memory is the container memory limit, e.g. "512m" or "3g". Empty means the default (512m).
+	Memory string `json:",omitempty"`
+	// Volumes are persistent named Docker volumes, each "name:/path/in/container".
+	// The Docker volume is minirail-<app>-<name> and survives redeploys and app deletion.
+	Volumes []string `json:",omitempty"`
 }
 
 var (
@@ -55,6 +60,10 @@ var (
 	envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	shaPattern    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	reservedNames = []string{"console", "www", "minirail"}
+	memoryPattern = regexp.MustCompile(`^[1-9][0-9]{0,5}[mg]$`)
+	volumePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,29}:/[A-Za-z0-9._/-]*$`)
+	// MaxMemoryMB caps one app container's memory limit.
+	MaxMemoryMB = 8192
 )
 
 func Labels(name string) map[string]string {
@@ -83,6 +92,12 @@ func (a App) Validate() error {
 			return fmt.Errorf("extra hostname %q must be a plain lowercase hostname such as app.example.com", host)
 		}
 	}
+	if err := validateMemory(a.Memory); err != nil {
+		return err
+	}
+	if err := validateVolumes(a.Volumes); err != nil {
+		return err
+	}
 	switch a.Type {
 	case Web:
 		if a.Port < 1 || a.Port > 65535 {
@@ -95,6 +110,68 @@ func (a App) Validate() error {
 		return validateSchedule(a.Schedule)
 	}
 	return errors.New("type must be web, worker or cron")
+}
+
+func validateMemory(memory string) error {
+	if memory == "" {
+		return nil
+	}
+	if !memoryPattern.MatchString(memory) {
+		return errors.New("memory must look like 512m or 3g")
+	}
+	if mb := MemoryMB(memory); mb < 64 || mb > MaxMemoryMB {
+		return fmt.Errorf("memory must be between 64m and %dm", MaxMemoryMB)
+	}
+	return nil
+}
+
+// MemoryMB converts a validated memory value such as "3g" to megabytes.
+func MemoryMB(memory string) int {
+	value, err := strconv.Atoi(memory[:len(memory)-1])
+	if err != nil {
+		return 0
+	}
+	if strings.HasSuffix(memory, "g") {
+		return value * 1024
+	}
+	return value
+}
+
+func validateVolumes(volumes []string) error {
+	var names, paths []string
+	for _, volume := range volumes {
+		if !volumePattern.MatchString(volume) || strings.Contains(volume, "..") {
+			return fmt.Errorf("volume %q must look like data:/data (lowercase name, absolute container path)", volume)
+		}
+		name, mountPath, _ := strings.Cut(volume, ":")
+		mountPath = path.Clean(mountPath)
+		if mountPath == "/" {
+			return fmt.Errorf("volume %q cannot mount at /", volume)
+		}
+		if slices.Contains(names, name) || slices.Contains(paths, mountPath) {
+			return fmt.Errorf("volume %q repeats a name or path", volume)
+		}
+		names = append(names, name)
+		paths = append(paths, mountPath)
+	}
+	return nil
+}
+
+// VolumeName is the Docker named volume behind one app volume.
+func VolumeName(appName, volumeName string) string {
+	return "minirail-" + appName + "-" + volumeName
+}
+
+// ParseVolumes splits a comma or newline separated list of name:/path entries.
+func ParseVolumes(text string) []string {
+	var volumes []string
+	for _, field := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' || r == '\r' }) {
+		field = strings.TrimSpace(field)
+		if field != "" && !slices.Contains(volumes, field) {
+			volumes = append(volumes, field)
+		}
+	}
+	return volumes
 }
 
 func validateReplicas(replicas int) error {

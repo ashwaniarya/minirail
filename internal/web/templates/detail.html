@@ -11,6 +11,14 @@
 <button>Save hostnames</button>
 </form>{{end}}
 
+<h2>Resources</h2>
+<form method="post" action="/apps/{{.App.Name}}/resources">
+<p><label>Memory <input name="memory" size="8" value="{{.App.Memory}}" placeholder="512m"></label>
+<label>Volumes <input name="volumes" size="40" value="{{range $i, $v := .App.Volumes}}{{if $i}}, {{end}}{{$v}}{{end}}" placeholder="data:/data"></label>
+<button>Save resources</button></p>
+<p>Applies on the next deploy or environment save. Volumes are kept when the app is deleted.</p>
+</form>
+
 <h2>Environment</h2>
 <form method="post" action="/apps/{{.App.Name}}/env">
 <textarea name="env" rows="8" placeholder="KEY=value">{{.Env}}</textarea>
