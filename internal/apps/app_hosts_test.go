@@ -1,0 +1,31 @@
+package apps
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestParseHosts(t *testing.T) {
+	got := ParseHosts(" Angel.Example.com, smallshop.example.com\nangel.example.com ")
+	want := []string{"angel.example.com", "smallshop.example.com"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	if ParseHosts("") != nil {
+		t.Fatal("empty input should give nil")
+	}
+}
+
+func TestValidateHosts(t *testing.T) {
+	base := App{Name: "x", Repo: "https://github.com/o/r", Branch: "main", Type: Web, Port: 8080, Root: ".", Replicas: 1}
+	base.Hosts = []string{"angel.example.com"}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid host rejected: %v", err)
+	}
+	for _, bad := range []string{"*.example.com", "nodots", "a b.example.com", "x.example.com/path", "UPPER.example.com"} {
+		base.Hosts = []string{bad}
+		if err := base.Validate(); err == nil {
+			t.Errorf("host %q should be rejected", bad)
+		}
+	}
+}

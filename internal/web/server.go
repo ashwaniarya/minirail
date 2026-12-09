@@ -671,5 +671,6 @@ func parseAppForm(r *http.Request) apps.App {
 		Port:     port,
 		Root:     root,
 		Replicas: 1,
+		Hosts:    apps.ParseHosts(r.FormValue("hosts")),
 	}
 }

@@ -47,7 +47,7 @@ What actually works and is tested:
 - **Databases**: Postgres container, one database per app, `DATABASE_URL` injected
 - **Dashboard**: Create apps, set env vars, deploy, run cron jobs, view logs, delete apps
 - **Auth**: Basic HTTP auth with admin password
-- **Domains**: Automatic subdomain routing via Caddy (app-name.yourdomain.com)
+- **Domains**: Automatic subdomain routing via Caddy (app-name.yourdomain.com); optional extra hostnames per web app (for example angel.example.com)
 - **HTTPS**: Automatic certificates via Caddy (Let's Encrypt)
 - **Networking**: Apps use Docker bridge network with stable container names, Caddy routes updated automatically
 

@@ -1,6 +1,6 @@
 {{define "content"}}
 <h1>{{.App.Name}}</h1>
-<p>{{.App.Type}} · {{.App.Repo}} @ {{.App.Branch}} · root {{.App.Root}}{{if .URL}} · <a href="{{.URL}}">{{.URL}}</a>{{end}}</p>
+<p>{{.App.Type}} · {{.App.Repo}} @ {{.App.Branch}} · root {{.App.Root}}{{if .URL}} · <a href="{{.URL}}">{{.URL}}</a>{{end}}{{range .App.Hosts}} · <a href="https://{{.}}">{{.}}</a>{{end}}</p>
 <p>Deployed: {{if .App.DeployedSHA}}{{short .App.DeployedSHA}}{{else}}not yet{{end}}</p>
 <form class="inline" method="post" action="/apps/{{.App.Name}}/deploy"><button>Deploy branch head</button></form>
 {{if eq .App.Type "cron"}}<form class="inline" method="post" action="/apps/{{.App.Name}}/run"><button>Run now</button></form>{{end}}
