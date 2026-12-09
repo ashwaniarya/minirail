@@ -13,6 +13,7 @@
 </select></label></p>
 <p><label>Port (web) <input name="port" type="number" value="{{.App.Port}}"></label></p>
 <p><label>Replicas (web, worker) <input name="replicas" type="number" value="{{.App.Replicas}}"></label></p>
+<p><label>Extra hostnames (web, optional, comma separated) <input name="hosts" value="{{range $i, $h := .App.Hosts}}{{if $i}}, {{end}}{{$h}}{{end}}" placeholder="shop.example.com"></label></p>
 <p><label>Schedule (cron) <input name="schedule" value="{{.App.Schedule}}" placeholder="*/15 * * * *"></label></p>
 <button>Create and deploy</button>
 </form>

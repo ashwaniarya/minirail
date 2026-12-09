@@ -42,6 +42,8 @@ type App struct {
 	Postgres    bool
 	Valkey      bool
 	DeployedSHA string
+	// Hosts are extra public hostnames that route to this web app, besides <name>.<domain>.
+	Hosts []string
 }
 
 var (
@@ -49,6 +51,7 @@ var (
 	repoPattern   = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 	branchPattern = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 	rootPattern   = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	hostPattern   = regexp.MustCompile(`^([a-z0-9]([-a-z0-9]*[a-z0-9])?\.)+[a-z]{2,}$`)
 	envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	shaPattern    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	reservedNames = []string{"console", "www", "minirail"}
@@ -74,6 +77,11 @@ func (a App) Validate() error {
 		return errors.New("branch may only contain letters, digits, '.', '_', '/' and '-'")
 	case !rootPattern.MatchString(a.Root) || path.IsAbs(a.Root) || slices.Contains(strings.Split(a.Root, "/"), ".."):
 		return errors.New("root must be a relative path inside the repo")
+	}
+	for _, host := range a.Hosts {
+		if len(host) > 253 || !hostPattern.MatchString(host) {
+			return fmt.Errorf("extra hostname %q must be a plain lowercase hostname such as app.example.com", host)
+		}
 	}
 	switch a.Type {
 	case Web:
@@ -178,4 +186,17 @@ func FromConfigMap(configMap *corev1.ConfigMap) (App, error) {
 		Valkey:      data["valkey"] == "true",
 		DeployedSHA: data["deployed-sha"],
 	}, nil
+}
+
+// ParseHosts splits a comma, space or newline separated list of hostnames,
+// lowercases them and drops duplicates and blanks.
+func ParseHosts(text string) []string {
+	var hosts []string
+	for _, field := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' || r == '\r' }) {
+		field = strings.ToLower(strings.TrimSpace(field))
+		if field != "" && !slices.Contains(hosts, field) {
+			hosts = append(hosts, field)
+		}
+	}
+	return hosts
 }

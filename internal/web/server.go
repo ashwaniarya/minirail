@@ -75,7 +75,8 @@ func (s *Server) Handler() http.Handler {
 	dashboard.HandleFunc("GET /apps/new", s.newForm)
 	dashboard.HandleFunc("POST /apps/new", s.create)
 	dashboard.HandleFunc("GET /apps/{name}", s.detail)
-	dashboard.HandleFunc("POST /apps/{name}/env", s.appAction(s.saveEnv))
+	dashboard.HandleFunc("POST /apps/{name}/env", s.saveEnvHandler)
+	dashboard.HandleFunc("POST /apps/{name}/hosts", s.saveHostsHandler)
 	dashboard.HandleFunc("POST /apps/{name}/deploy", s.deployHandler)
 	dashboard.HandleFunc("POST /apps/{name}/run", s.appAction(s.runCronNow))
 	dashboard.HandleFunc("POST /apps/{name}/delete", s.remove)
@@ -248,11 +249,76 @@ func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
 	return nil
 }
 
-func (s *Server) saveEnv(ctx context.Context, app apps.App) error {
-	// Parse env vars from form
-	// Note: in real implementation, this would come from r.PostFormValue("env")
-	// but we need access to the request, so we handle it differently
-	return nil
+// saveEnvHandler stores the env textarea for an app and, if the app is already
+// deployed, recreates its container so the new values are live.
+func (s *Server) saveEnvHandler(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	app, err := s.Store.GetApp(name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
+		return
+	}
+	env, err := apps.ParseEnv(r.PostFormValue("env"))
+	if err != nil {
+		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
+		return
+	}
+	if err := s.Store.SaveEnv(name, env); err != nil {
+		fail(w, err)
+		return
+	}
+	if app.DeployedSHA != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		imageRef := build.ImageRef(s.Config.Registry, app.Name, app.DeployedSHA)
+		if _, err := s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env); err != nil {
+			fail(w, fmt.Errorf("restart app with new environment: %w", err))
+			return
+		}
+	}
+	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
+}
+
+// saveHostsHandler replaces a web app's extra hostnames and, if the app is
+// already deployed, rewrites its Caddy route.
+func (s *Server) saveHostsHandler(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	app, err := s.Store.GetApp(name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
+		return
+	}
+	if app.Type != apps.Web {
+		fail(w, fmt.Errorf("%w: only web apps have hostnames", errBadRequest))
+		return
+	}
+	app.Hosts = apps.ParseHosts(r.PostFormValue("hosts"))
+	if err := app.Validate(); err != nil {
+		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
+		return
+	}
+	if err := s.Store.SaveApp(app); err != nil {
+		fail(w, err)
+		return
+	}
+	if app.DeployedSHA != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		containerName := fmt.Sprintf("minirail-%s-web", app.Name)
+		if err := s.CaddyClient.AddRoute(ctx, app, s.Config.Domain, containerName, app.Port); err != nil {
+			fail(w, fmt.Errorf("update route: %w", err))
+			return
+		}
+	}
+	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
 }
 
 // deployHandler handles deploy requests by starting background deploy
@@ -671,5 +737,6 @@ func parseAppForm(r *http.Request) apps.App {
 		Port:     port,
 		Root:     root,
 		Replicas: 1,
+		Hosts:    apps.ParseHosts(r.FormValue("hosts")),
 	}
 }

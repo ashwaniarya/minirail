@@ -44,14 +44,14 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 		return fmt.Errorf("only web apps get routes")
 	}
 
-	host := apps.Host(app.Name, domain)
+	hosts := append([]string{apps.Host(app.Name, domain)}, app.Hosts...)
 
 	route := map[string]interface{}{
 		"@id":      fmt.Sprintf("minirail-%s", app.Name),
 		"terminal": true,
 		"match": []map[string]interface{}{
 			{
-				"host": []string{host},
+				"host": hosts,
 			},
 		},
 		"handle": []map[string]interface{}{
