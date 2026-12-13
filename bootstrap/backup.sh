@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # Nightly backup script for minirail
 # Run by minirail-backup.timer (installed by vps-setup.sh), as the minirail user.
-# Set BACKUP_SYNC_COMMAND in /opt/minirail/.env to copy backups off the box.
+# Settings come from /etc/minirail/backup.env (root-owned 0600, loaded by
+# systemd), so the minirail user cannot change them.
+# BACKUP_AGE_RECIPIENT encrypts every archive with age.
+# BACKUP_SYNC_COMMAND copies backups off the box and needs the recipient.
 
 set -euo pipefail
 
 BACKUP_DIR="${BACKUP_DIR:-/opt/minirail/backups}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
 BACKUP_SYNC_COMMAND="${BACKUP_SYNC_COMMAND:-}"
+BACKUP_AGE_RECIPIENT="${BACKUP_AGE_RECIPIENT:-}"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 
 main() {
+    require_encryption_for_sync
     echo "🔄 Starting backup: $TIMESTAMP"
-    
+
     umask 077
     mkdir -p "$BACKUP_DIR"
     
@@ -20,6 +25,7 @@ main() {
     backup_caddy_data
     backup_env
     backup_app_data
+    encrypt_archives
     cleanup_old_backups
     
     if [[ -n "$BACKUP_SYNC_COMMAND" ]]; then
@@ -27,6 +33,28 @@ main() {
     fi
     
     echo "✅ Backup complete: $TIMESTAMP"
+}
+
+require_encryption_for_sync() {
+    if [[ -n "$BACKUP_SYNC_COMMAND" && -z "$BACKUP_AGE_RECIPIENT" ]]; then
+        echo "Refusing off-box sync: set BACKUP_AGE_RECIPIENT so archives are encrypted." >&2
+        exit 1
+    fi
+    if [[ -n "$BACKUP_AGE_RECIPIENT" ]] && ! command -v age >/dev/null 2>&1; then
+        echo "BACKUP_AGE_RECIPIENT is set but age is not installed." >&2
+        exit 1
+    fi
+}
+
+encrypt_archives() {
+    [[ -n "$BACKUP_AGE_RECIPIENT" ]] || return 0
+    echo "🔐 Encrypting archives with age..."
+    local plain_file
+    for plain_file in "$BACKUP_DIR"/*-"$TIMESTAMP".sql.gz "$BACKUP_DIR"/*-"$TIMESTAMP".tar.gz; do
+        [[ -f "$plain_file" ]] || continue
+        age -r "$BACKUP_AGE_RECIPIENT" -o "$plain_file.age" "$plain_file"
+        rm -f "$plain_file"
+    done
 }
 
 backup_postgres() {
@@ -83,6 +111,7 @@ cleanup_old_backups() {
     
     find "$BACKUP_DIR" -name "*.sql.gz" -mtime "+$BACKUP_RETENTION_DAYS" -delete
     find "$BACKUP_DIR" -name "*.tar.gz" -mtime "+$BACKUP_RETENTION_DAYS" -delete
+    find "$BACKUP_DIR" -name "*.age" -mtime "+$BACKUP_RETENTION_DAYS" -delete
     
     echo "   Cleanup complete"
 }

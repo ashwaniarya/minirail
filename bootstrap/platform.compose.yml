@@ -6,7 +6,7 @@ name: minirail-platform
 
 services:
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     container_name: minirail-caddy
     restart: unless-stopped
     # --resume reloads the config minirail last wrote, so routes survive a
@@ -28,7 +28,8 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     networks:
-      minirail: {}
+      minirail:
+        ipv4_address: ${CADDY_NET_IP:-172.30.254.2}
       caddy-admin:
         ipv4_address: ${CADDY_ADMIN_IP:-172.30.255.2}
     mem_limit: 256m
@@ -37,7 +38,7 @@ services:
     security_opt: ["no-new-privileges:true"]
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     container_name: minirail-postgres
     restart: unless-stopped
     environment:
@@ -69,6 +70,9 @@ secrets:
 networks:
   minirail:
     name: minirail
+    ipam:
+      config:
+        - subnet: ${MINIRAIL_NET_SUBNET:-172.30.254.0/24}
   caddy-admin:
     name: minirail-caddy-admin
     internal: true
