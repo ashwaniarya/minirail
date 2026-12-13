@@ -337,7 +337,7 @@ func TestRenderTemplate(t *testing.T) {
 	`))
 
 	rec := httptest.NewRecorder()
-	render(rec, http.StatusOK, tmpl, map[string]string{"Name": "World"})
+	render(rec, httptest.NewRequest("GET", "/", nil), http.StatusOK, tmpl, map[string]string{"Name": "World"})
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("Status: got %d, want %d", rec.Code, http.StatusOK)
@@ -491,7 +491,7 @@ func TestWebhookDedupesDeliveryID(t *testing.T) {
 func TestDeliveryLogIsBounded(t *testing.T) {
 	var log deliveryLog
 	for i := range maxRememberedDeliveries + 10 {
-		log.firstSeen(strconv.Itoa(i))
+		log.remember(strconv.Itoa(i))
 	}
 	if len(log.seen) > maxRememberedDeliveries {
 		t.Errorf("remembered %d ids, cap %d", len(log.seen), maxRememberedDeliveries)

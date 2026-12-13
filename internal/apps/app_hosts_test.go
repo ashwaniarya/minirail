@@ -43,3 +43,15 @@ func TestCheckHostsFree(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckHostsFreeReservesApexWwwConsoleCaseInsensitively(t *testing.T) {
+	for _, host := range []string{"example.com", "www.example.com", "console.example.com", "Console.Example.com"} {
+		if err := (App{Name: "a", Hosts: []string{host}}).CheckHostsFree("example.com", nil); err == nil {
+			t.Errorf("%s accepted", host)
+		}
+	}
+	other := []App{{Name: "b", Hosts: []string{"shop.dev"}}}
+	if err := (App{Name: "a", Hosts: []string{"SHOP.dev"}}).CheckHostsFree("example.com", other); err == nil {
+		t.Error("case-variant duplicate accepted")
+	}
+}

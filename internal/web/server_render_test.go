@@ -157,7 +157,7 @@ func TestDetailBuildStatusRenders(t *testing.T) {
 		Log:       "cloning repository",
 	}
 	rec := httptest.NewRecorder()
-	render(rec, http.StatusOK, page("detail"), map[string]interface{}{
+	render(rec, httptest.NewRequest("GET", "/", nil), http.StatusOK, page("detail"), map[string]interface{}{
 		"App": apps.App{
 			Name:   "hello",
 			Type:   apps.Web,

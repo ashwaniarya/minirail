@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/robfig/cron/v3"
 	corev1 "k8s.io/api/core/v1"
@@ -42,6 +43,8 @@ type App struct {
 	Postgres    bool
 	Valkey      bool
 	DeployedSHA string
+	// DeployedCommitAt is the signed commit time of the last webhook deploy; zero when unknown.
+	DeployedCommitAt time.Time
 	// Hosts are extra public hostnames that route to this web app, besides <name>.<domain>.
 	Hosts []string
 }
@@ -98,15 +101,16 @@ func (a App) Validate() error {
 }
 
 func (a App) CheckHostsFree(domain string, existing []App) error {
+	reserved := []string{domain, "www." + domain, "console." + domain}
 	for _, host := range a.Hosts {
-		if host == "console."+domain {
+		if slices.ContainsFunc(reserved, func(name string) bool { return strings.EqualFold(host, name) }) {
 			return fmt.Errorf("hostname %q is reserved for the console", host)
 		}
 		for _, other := range existing {
 			if other.Name == a.Name {
 				continue
 			}
-			if host == Host(other.Name, domain) || slices.Contains(other.Hosts, host) {
+			if strings.EqualFold(host, Host(other.Name, domain)) || slices.ContainsFunc(other.Hosts, func(taken string) bool { return strings.EqualFold(host, taken) }) {
 				return fmt.Errorf("hostname %q is already used by app %s", host, other.Name)
 			}
 		}

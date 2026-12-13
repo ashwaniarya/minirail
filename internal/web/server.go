@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -41,10 +43,13 @@ const (
 	maxLoginFailures        = 5
 	loginFailureWindow      = 15 * time.Minute
 	maxTrackedClients       = 10000
+	maxGlobalLoginFailures  = 200
 	maxRememberedDeliveries = 1024
 )
 
-const dashboardCSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+const dashboardCSPFormat = "default-src 'none'; script-src 'nonce-%s'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+type nonceKey struct{}
 
 var errBadRequest = errors.New("bad request")
 
@@ -58,6 +63,7 @@ var templateFuncs = template.FuncMap{
 		}
 		return sha
 	},
+	"nonce": func() string { return "" },
 	"buildStatus": func(record *build.BuildRecord) string {
 		if record == nil {
 			return "unknown"
@@ -81,6 +87,28 @@ type Server struct {
 
 	loginFailures loginThrottle
 	deliveries    deliveryLog
+	appLocks      keyedMutex
+	appsMu        sync.Mutex
+}
+
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func (k *keyedMutex) lock(key string) (unlock func()) {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = map[string]*sync.Mutex{}
+	}
+	lock := k.locks[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		k.locks[key] = lock
+	}
+	k.mu.Unlock()
+	lock.Lock()
+	return lock.Unlock
 }
 
 type failureWindow struct {
@@ -91,11 +119,15 @@ type failureWindow struct {
 type loginThrottle struct {
 	mu      sync.Mutex
 	clients map[string]failureWindow
+	global  failureWindow
 }
 
 func (t *loginThrottle) blocked(client string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if time.Since(t.global.start) <= loginFailureWindow && t.global.count >= maxGlobalLoginFailures {
+		return true
+	}
 	window, ok := t.clients[client]
 	if ok && time.Since(window.start) > loginFailureWindow {
 		delete(t.clients, client)
@@ -107,8 +139,15 @@ func (t *loginThrottle) blocked(client string) bool {
 func (t *loginThrottle) recordFailure(client string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.clients == nil || len(t.clients) >= maxTrackedClients {
+	if t.global.count == 0 || time.Since(t.global.start) > loginFailureWindow {
+		t.global = failureWindow{start: time.Now()}
+	}
+	t.global.count++
+	if t.clients == nil {
 		t.clients = map[string]failureWindow{}
+	}
+	if _, tracked := t.clients[client]; !tracked && len(t.clients) >= maxTrackedClients {
+		t.evict()
 	}
 	window := t.clients[client]
 	if window.count == 0 {
@@ -116,6 +155,23 @@ func (t *loginThrottle) recordFailure(client string) {
 	}
 	window.count++
 	t.clients[client] = window
+}
+
+func (t *loginThrottle) evict() {
+	var oldestClient string
+	var oldestStart time.Time
+	for client, window := range t.clients {
+		if time.Since(window.start) > loginFailureWindow {
+			delete(t.clients, client)
+			continue
+		}
+		if oldestClient == "" || window.start.Before(oldestStart) {
+			oldestClient, oldestStart = client, window.start
+		}
+	}
+	if len(t.clients) >= maxTrackedClients {
+		delete(t.clients, oldestClient)
+	}
 }
 
 func (t *loginThrottle) reset(client string) {
@@ -130,11 +186,17 @@ type deliveryLog struct {
 	order []string
 }
 
-func (d *deliveryLog) firstSeen(id string) bool {
+func (d *deliveryLog) seenBefore(id string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.seen[id]
+}
+
+func (d *deliveryLog) remember(id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.seen[id] {
-		return false
+		return
 	}
 	if d.seen == nil {
 		d.seen = map[string]bool{}
@@ -145,20 +207,30 @@ func (d *deliveryLog) firstSeen(id string) bool {
 	}
 	d.seen[id] = true
 	d.order = append(d.order, id)
-	return true
 }
 
-// Caddy appends the real peer to X-Forwarded-For, so the last entry cannot be spoofed by the caller.
+// X-Forwarded-For is honoured only from a loopback or private peer (the Caddy proxy), which appends the real client last.
 func clientIP(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		parts := strings.Split(forwarded, ",")
-		return strings.TrimSpace(parts[len(parts)-1])
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		peer = r.RemoteAddr
 	}
-	return host
+	address := net.ParseIP(peer)
+	if address != nil && (address.IsLoopback() || address.IsPrivate()) {
+		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+			parts := strings.Split(forwarded, ",")
+			if client := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); client != nil {
+				address = client
+			}
+		}
+	}
+	if address == nil {
+		return peer
+	}
+	if address.To4() == nil {
+		return address.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return address.String()
 }
 
 func isCrossSiteWrite(r *http.Request) bool {
@@ -206,7 +278,9 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		header.Set("X-Frame-Options", "DENY")
 		header.Set("X-Content-Type-Options", "nosniff")
 		header.Set("Referrer-Policy", "no-referrer")
-		header.Set("Content-Security-Policy", dashboardCSP)
+		nonce := newNonce()
+		header.Set("Content-Security-Policy", fmt.Sprintf(dashboardCSPFormat, nonce))
+		r = r.WithContext(context.WithValue(r.Context(), nonceKey{}, nonce))
 
 		client := clientIP(r)
 		if s.loginFailures.blocked(client) {
@@ -230,6 +304,14 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func newNonce() string {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		panic(err)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
 }
 
 func (s *Server) validateApp(app apps.App) error {
@@ -274,11 +356,11 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		rows = append(rows, row)
 	}
 
-	render(w, http.StatusOK, page("index"), rows)
+	render(w, r, http.StatusOK, page("index"), rows)
 }
 
 func (s *Server) newForm(w http.ResponseWriter, r *http.Request) {
-	render(w, http.StatusOK, page("new"), nil)
+	render(w, r, http.StatusOK, page("new"), nil)
 }
 
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +370,8 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	app := parseAppForm(r)
+	s.appsMu.Lock()
+	defer s.appsMu.Unlock()
 	if err := s.validateApp(app); err != nil {
 		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
 		return
@@ -328,7 +412,7 @@ func (s *Server) detail(w http.ResponseWriter, r *http.Request) {
 		containers = nil
 	}
 
-	render(w, http.StatusOK, page("detail"), map[string]interface{}{
+	render(w, r, http.StatusOK, page("detail"), map[string]interface{}{
 		"App":        app,
 		"Env":        apps.FormatEnv(env),
 		"URL":        s.appURL(app),
@@ -425,25 +509,12 @@ func (s *Server) saveEnvHandler(w http.ResponseWriter, r *http.Request) {
 // already deployed, rewrites its Caddy route.
 func (s *Server) saveHostsHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	app, err := s.Store.GetApp(name)
-	if err != nil {
-		fail(w, err)
-		return
-	}
 	if err := r.ParseForm(); err != nil {
 		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
 		return
 	}
-	if app.Type != apps.Web {
-		fail(w, fmt.Errorf("%w: only web apps have hostnames", errBadRequest))
-		return
-	}
-	app.Hosts = apps.ParseHosts(r.PostFormValue("hosts"))
-	if err := s.validateApp(app); err != nil {
-		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
-		return
-	}
-	if err := s.Store.SaveApp(app); err != nil {
+	app, err := s.saveHosts(name, apps.ParseHosts(r.PostFormValue("hosts")))
+	if err != nil {
 		fail(w, err)
 		return
 	}
@@ -457,6 +528,23 @@ func (s *Server) saveHostsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
+}
+
+func (s *Server) saveHosts(name string, hosts []string) (apps.App, error) {
+	s.appsMu.Lock()
+	defer s.appsMu.Unlock()
+	app, err := s.Store.GetApp(name)
+	if err != nil {
+		return app, err
+	}
+	if app.Type != apps.Web {
+		return app, fmt.Errorf("%w: only web apps have hostnames", errBadRequest)
+	}
+	app.Hosts = hosts
+	if err := s.validateApp(app); err != nil {
+		return app, fmt.Errorf("%w: %v", errBadRequest, err)
+	}
+	return app, s.Store.SaveApp(app)
 }
 
 // deployHandler handles deploy requests by starting background deploy
@@ -495,13 +583,23 @@ func (s *Server) deployBackground(app apps.App) {
 
 	log.Printf("Resolved %s to SHA %s", app.Branch, shortSHA(sha))
 
-	s.deployBackgroundWithSHA(app, sha)
+	s.deployBackgroundWithSHA(app, sha, time.Time{})
 }
 
-func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
+func (s *Server) deployBackgroundWithSHA(app apps.App, sha string, commitAt time.Time) {
+	defer s.appLocks.lock(app.Name)()
+
 	// Use background context with generous timeout
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+
+	if current, err := s.Store.GetApp(app.Name); err == nil {
+		app = current
+	}
+	if isStalePush(app, commitAt) {
+		log.Printf("Skipping deploy of %s@%s: older than the deployed commit", app.Name, shortSHA(sha))
+		return
+	}
 
 	// Trigger build
 	if err := s.Builder.TriggerBuild(ctx, app, sha); err != nil {
@@ -528,7 +626,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 			case build.StatusSucceeded:
 				log.Printf("Build succeeded for %s@%s, deploying...", app.Name, shortSHA(sha))
 				// Deploy the built image
-				if err := s.deployImage(ctx, app, record.ImageRef, sha); err != nil {
+				if err := s.deployImage(ctx, app, record.ImageRef, sha, commitAt); err != nil {
 					log.Printf("Deploy failed: %v", err)
 				} else {
 					log.Printf("Deploy succeeded for %s", app.Name)
@@ -542,7 +640,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 	}
 }
 
-func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha string) error {
+func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha string, commitAt time.Time) error {
 	log.Printf("Deploying image %s for %s", imageRef, app.Name)
 
 	env, err := s.Store.GetEnv(app.Name)
@@ -572,7 +670,12 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 
 	// Update app with deployed SHA
 	app.DeployedSHA = sha
+	app.DeployedCommitAt = commitAt
 	return s.Store.SaveApp(app)
+}
+
+func isStalePush(app apps.App, commitAt time.Time) bool {
+	return !commitAt.IsZero() && commitAt.Before(app.DeployedCommitAt)
 }
 
 func (s *Server) attachPostgres(ctx context.Context, app apps.App) error {
@@ -734,43 +837,51 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if id := r.Header.Get("X-GitHub-Delivery"); id != "" && !s.deliveries.firstSeen(id) {
+	id := r.Header.Get("X-GitHub-Delivery")
+	if id != "" && s.deliveries.seenBefore(id) {
 		http.Error(w, "duplicate delivery", http.StatusConflict)
 		return
 	}
 
+	if s.handleDelivery(w, r, body) && id != "" {
+		s.deliveries.remember(id)
+	}
+}
+
+// handleDelivery reports whether the delivery was handled successfully.
+func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request, body []byte) bool {
 	switch r.Header.Get("X-GitHub-Event") {
 	case "ping":
 		w.WriteHeader(http.StatusOK)
-		return
+		return true
 	case "push":
 		// Continue processing
 	default:
 		w.WriteHeader(http.StatusNoContent)
-		return
+		return true
 	}
 
 	var event pushEvent
 	if err := json.Unmarshal(body, &event); err != nil {
 		http.Error(w, "invalid push payload", http.StatusBadRequest)
-		return
+		return false
 	}
 
 	branch, isBranch := strings.CutPrefix(event.Ref, "refs/heads/")
 	if event.Deleted || !isBranch {
 		w.WriteHeader(http.StatusNoContent)
-		return
+		return true
 	}
 
 	if !apps.ValidSHA(event.After) {
 		http.Error(w, "invalid after sha", http.StatusBadRequest)
-		return
+		return false
 	}
 
 	allApps, err := s.Store.ListApps()
 	if err != nil {
 		fail(w, err)
-		return
+		return false
 	}
 
 	repo := apps.NormalizeRepo(event.Repository.HTMLURL)
@@ -780,26 +891,35 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		if app.Repo != repo || app.Branch != branch {
 			continue
 		}
+		commitAt, _ := time.Parse(time.RFC3339, event.HeadCommit.Timestamp)
+		if isStalePush(app, commitAt) {
+			log.Printf("webhook: ignoring stale push to %s@%s for %s", branch, event.After[:7], app.Name)
+			continue
+		}
 		matched++
 
 		log.Printf("webhook: deploying %s from push to %s@%s", app.Name, branch, event.After[:7])
 
 		// Start deploy in background
-		go s.deployBackgroundWithSHA(app, event.After)
+		go s.deployBackgroundWithSHA(app, event.After, commitAt)
 	}
 
 	if matched == 0 {
 		w.WriteHeader(http.StatusNoContent)
-		return
+		return true
 	}
 
 	w.WriteHeader(http.StatusAccepted)
+	return true
 }
 
 type pushEvent struct {
 	Ref        string `json:"ref"`
 	After      string `json:"after"`
 	Deleted    bool   `json:"deleted"`
+	HeadCommit struct {
+		Timestamp string `json:"timestamp"`
+	} `json:"head_commit"`
 	Repository struct {
 		HTMLURL string `json:"html_url"`
 	} `json:"repository"`
@@ -833,9 +953,10 @@ func (s *Server) appURL(app apps.App) string {
 	return s.Config.Scheme + "://" + apps.Host(app.Name, s.Config.Domain)
 }
 
-func render(w http.ResponseWriter, status int, tmpl *template.Template, data any) {
+func render(w http.ResponseWriter, r *http.Request, status int, tmpl *template.Template, data any) {
+	nonce, _ := r.Context().Value(nonceKey{}).(string)
 	var body bytes.Buffer
-	if err := tmpl.ExecuteTemplate(&body, "layout", data); err != nil {
+	if err := tmpl.Funcs(template.FuncMap{"nonce": func() string { return nonce }}).ExecuteTemplate(&body, "layout", data); err != nil {
 		log.Printf("render %s: %v", tmpl.Name(), err)
 		http.Error(w, "render failed", http.StatusInternalServerError)
 		return
@@ -855,7 +976,7 @@ func fail(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		log.Printf("server error: %v", err)
-		http.Error(w, "server error: "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, "server error", http.StatusInternalServerError)
 	}
 }
 
