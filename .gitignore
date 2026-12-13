@@ -12,11 +12,10 @@ builds-test/
 *.test
 start-test.sh
 
-# Build output (root only; internal/build is the Go package)
-minirail
+# Build output (root binary only; build/ and internal/build are source)
+/minirail
 *.exe
 /dist/
-/build/
 
 # Logs
 *.log
@@ -25,3 +24,6 @@ minirail
 __pycache__/
 *.pyc
 .env
+.env.local
+data-local/
+builds-local/

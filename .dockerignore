@@ -1,0 +1,10 @@
+.env*
+!.env.example
+.git
+.github
+data-test/
+data-local/
+builds-test/
+builds-local/
+node_modules/
+*.log
