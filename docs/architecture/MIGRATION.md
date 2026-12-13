@@ -127,7 +127,11 @@ pg_dumpall -h <host> -U doadmin | gzip > minirail-dbs.sql.gz
 ```bash
 # Bootstrap Ubuntu VPS
 ssh root@your-vps
-bash <(curl -fsSL https://raw.githubusercontent.com/owner/minirail/main/bootstrap/vps-setup.sh)
+git clone https://github.com/owner/minirail.git /opt/minirail-src
+cd /opt/minirail-src
+git log -1 --format='%H %an %s'   # check this is the commit you expect
+less bootstrap/vps-setup.sh       # read before running as root
+bash bootstrap/vps-setup.sh
 ```
 
 ### 4. Restore PostgreSQL data
@@ -154,14 +158,16 @@ BRANCH=$(jq -r '.data.branch' app-config.json)
 TYPE=$(jq -r '.data.type' app-config.json)
 
 # Create app in VPS via dashboard or API
-curl -u admin:PASSWORD https://console.apps.example.com/apps/new \
+# Credentials go through a curl config, never argv. Set ADMIN_PASSWORD with a hidden prompt first.
+printf 'user = "admin:%s"\n' "$ADMIN_PASSWORD" | \
+  curl --config - https://console.apps.example.com/apps/new \
   -d "name=$APP_NAME&repo=$REPO&branch=$BRANCH&type=$TYPE"
 
 # Set env vars
 kubectl get secret <app>-env -n apps -o json | \
   jq -r '.data | to_entries[] | "\(.key)=\(.value | @base64d)"' | \
-  curl -u admin:PASSWORD https://console.apps.example.com/apps/$APP_NAME/env \
-    -d @-
+  curl --config <(printf 'user = "admin:%s"\n' "$ADMIN_PASSWORD") \
+    https://console.apps.example.com/apps/$APP_NAME/env -d @-
 ```
 
 ### 6. Update DNS

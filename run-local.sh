@@ -135,7 +135,7 @@ if [ ! -f .env.local ]; then
     cat > .env.local <<EOF
 DOMAIN=localhost
 ADMIN_PASSWORD=$(openssl rand -hex 12)
-WEBHOOK_SECRET=local-webhook-secret
+WEBHOOK_SECRET=$(openssl rand -hex 32)
 GITHUB_TOKEN=
 REGISTRY=localhost:5000
 DATA_DIR=./data-local

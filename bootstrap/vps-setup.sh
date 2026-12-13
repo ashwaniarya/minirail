@@ -222,12 +222,13 @@ install_firewall_service() {
     cat > "$MINIRAIL_FIREWALL_UNIT" <<EOF
 [Unit]
 Description=minirail host firewall rules
-After=docker.service
+Before=docker.service fail2ban.service
 PartOf=docker.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+Restart=on-failure
 EnvironmentFile=${MINIRAIL_FIREWALL_ENV}
 ExecStart=${MINIRAIL_FIREWALL_BIN}
 

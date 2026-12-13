@@ -15,9 +15,9 @@ SSH_PORT="${SSH_PORT:-22}"
 main() {
     case "$MINIRAIL_FIREWALL" in
         iptables)
+            block_tenant_metadata_access
             apply_iptables_rules
             restrict_console_port
-            block_tenant_metadata_access
             ;;
         ufw)
             block_tenant_metadata_access
@@ -41,10 +41,10 @@ apply_iptables_rules() {
 allow_port() {
     local proto="$1"
     local port="$2"
-    if iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+    if iptables -w -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
         return 0
     fi
-    iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
+    iptables -w -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
 }
 
 # restrict_console_port makes the console port default-deny on the host:
@@ -54,14 +54,18 @@ allow_port() {
 # but not Caddy's address.
 restrict_console_port() {
     delete_console_port_rules iptables
-    iptables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
-    iptables -I INPUT 1 -s "$CADDY_NET_IP" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
-    iptables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+    iptables -w -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
+    iptables -w -I INPUT 1 -s "$CADDY_NET_IP" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+    iptables -w -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
     if command -v ip6tables >/dev/null 2>&1; then
-        delete_console_port_rules ip6tables
-        ip6tables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
-        ip6tables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+        restrict_console_port_v6 || echo "WARNING: ip6tables rules failed; IPv6 console port not restricted" >&2
     fi
+}
+
+restrict_console_port_v6() {
+    delete_console_port_rules ip6tables
+    ip6tables -w -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
+    ip6tables -w -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
 }
 
 delete_console_port_rules() {
@@ -70,17 +74,18 @@ delete_console_port_rules() {
     while read -r rule; do
         if [[ "$rule" == "-A INPUT "*" --dport ${MINIRAIL_PORT} "* ]]; then
             # shellcheck disable=SC2086
-            "$firewall_command" ${rule/-A/-D}
+            "$firewall_command" -w ${rule/-A/-D}
         fi
-    done < <("$firewall_command" -S INPUT)
+    done < <("$firewall_command" -w -S INPUT)
 }
 
 # block_tenant_metadata_access drops container traffic to the link-local range
 # (cloud metadata serves instance credentials). DOCKER-USER is checked before
 # Docker's own forwarding rules and survives Docker restarts.
 block_tenant_metadata_access() {
-    if ! iptables -C DOCKER-USER -d 169.254.0.0/16 -j DROP 2>/dev/null; then
-        iptables -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP
+    iptables -w -N DOCKER-USER 2>/dev/null || true
+    if ! iptables -w -C DOCKER-USER -d 169.254.0.0/16 -j DROP 2>/dev/null; then
+        iptables -w -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP
     fi
 }
 

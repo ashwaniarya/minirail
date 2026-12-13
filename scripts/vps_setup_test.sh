@@ -45,6 +45,15 @@ if ! grep -q 'DOCKER_CONFIG=/var/lib/minirail/docker' "$root/bootstrap/minirail.
     fail "systemd unit does not set DOCKER_CONFIG"
 fi
 
+unit_text="$(declare -f install_firewall_service)"
+grep -qF 'Before=docker.service fail2ban.service' <<<"$unit_text" || fail "firewall unit not ordered Before docker and fail2ban"
+if grep -qF 'After=docker.service' <<<"$unit_text"; then fail "firewall unit still After=docker.service"; fi
+grep -qF 'PartOf=docker.service' <<<"$unit_text" || fail "firewall unit lost PartOf=docker.service"
+grep -qF 'Restart=on-failure' <<<"$unit_text" || fail "firewall unit has no Restart=on-failure"
+if grep -E '^\s*(ip6?tables) ' "$root/bootstrap/minirail-firewall.sh" | grep -vqE '(ip6?tables) -w '; then
+    fail "firewall script has an iptables call without -w"
+fi
+
 hosts="$(mktemp)"
 printf '127.0.0.1 localhost\n' > "$hosts"
 ensure_hosts_alias "$hosts" postgres
@@ -91,7 +100,7 @@ log="$workdir-calls"
 cat > "$bin/iptables" <<EOF
 #!/bin/sh
 echo "iptables \$*" >> "$log"
-if [ "\$1" = "-C" ]; then
+if [ "\$2" = "-C" ]; then
     exit 1
 fi
 exit 0
@@ -106,7 +115,7 @@ PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables apply_iptables_rules
 if grep -q '^ufw ' "$log"; then
     fail "iptables mode called ufw"
 fi
-if ! grep -q 'iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT' "$log"; then
+if ! grep -q 'iptables -w -I INPUT 1 -p tcp --dport 80 -j ACCEPT' "$log"; then
     fail "iptables mode did not open port 80"
 fi
 # A second run sees the rule and must not insert it again.
@@ -131,7 +140,7 @@ for tool in iptables ip6tables; do
     cat > "$bin/$tool" <<STUB
 #!/bin/sh
 echo "$tool \$*" >> "$log"
-if [ "\$1" = "-S" ]; then
+if [ "\$2" = "-S" ]; then
     echo "-A INPUT -s 172.16.0.0/12 -p tcp -m tcp --dport 8080 -j ACCEPT"
     echo "-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT"
 fi
@@ -161,23 +170,23 @@ mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT=8080 restrict_console_port
 console_calls="$(tail -n +"$((mark + 1))" "$log")"
 for expected in \
-    'iptables -D INPUT -s 172.16.0.0/12 -p tcp -m tcp --dport 8080 -j ACCEPT' \
-    'iptables -I INPUT 1 -p tcp --dport 8080 -j DROP' \
-    "iptables -I INPUT 1 -s $CADDY_NET_IP -p tcp --dport 8080 -j ACCEPT" \
-    'iptables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT' \
-    'ip6tables -I INPUT 1 -p tcp --dport 8080 -j DROP' \
-    'ip6tables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT'; do
+    'iptables -w -D INPUT -s 172.16.0.0/12 -p tcp -m tcp --dport 8080 -j ACCEPT' \
+    'iptables -w -I INPUT 1 -p tcp --dport 8080 -j DROP' \
+    "iptables -w -I INPUT 1 -s $CADDY_NET_IP -p tcp --dport 8080 -j ACCEPT" \
+    'iptables -w -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT' \
+    'ip6tables -w -I INPUT 1 -p tcp --dport 8080 -j DROP' \
+    'ip6tables -w -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT'; do
     grep -qxF "$expected" <<<"$console_calls" || fail "console port rules missing: $expected"
 done
 if grep -q -- '-D INPUT.*dport 443' <<<"$console_calls"; then
     fail "restrict_console_port touched another port"
 fi
-drop_line="$(grep -nxF 'iptables -I INPUT 1 -p tcp --dport 8080 -j DROP' <<<"$console_calls" | cut -d: -f1)"
+drop_line="$(grep -nxF 'iptables -w -I INPUT 1 -p tcp --dport 8080 -j DROP' <<<"$console_calls" | cut -d: -f1)"
 accept_line="$(grep -n -- "-s $CADDY_NET_IP" <<<"$console_calls" | cut -d: -f1)"
 if [[ "$drop_line" -ge "$accept_line" ]]; then
     fail "Caddy ACCEPT must be inserted after DROP so it sits above it"
 fi
-loopback_line="$(grep -nxF 'iptables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT' <<<"$console_calls" | cut -d: -f1)"
+loopback_line="$(grep -nxF 'iptables -w -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT' <<<"$console_calls" | cut -d: -f1)"
 if [[ "$loopback_line" -le "$drop_line" ]]; then
     fail "loopback ACCEPT must be inserted after DROP so it sits above it"
 fi
@@ -186,13 +195,21 @@ fi
 cat > "$bin/iptables" <<STUB
 #!/bin/sh
 echo "iptables \$*" >> "$log"
-[ "\$1" = "-C" ] && exit 1
+[ "\$2" = "-C" ] && exit 1
 exit 0
 STUB
 mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" block_tenant_metadata_access
-grep -qxF 'iptables -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP' <(tail -n +"$((mark + 1))" "$log") \
+grep -qxF 'iptables -w -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP' <(tail -n +"$((mark + 1))" "$log") \
     || fail "metadata block not inserted into DOCKER-USER"
+grep -qxF 'iptables -w -N DOCKER-USER' <(tail -n +"$((mark + 1))" "$log") \
+    || fail "DOCKER-USER chain not created when missing"
+
+# main applies the metadata block before any INPUT rule.
+mark="$(wc -l < "$log")"
+PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables main >/dev/null 2>&1 || true
+first_call="$(tail -n +"$((mark + 1))" "$log" | grep -v ' -w -N ' | head -n 1)"
+[[ "$first_call" == *DOCKER-USER* ]] || fail "metadata rule not applied first: $first_call"
 
 # The firewall runs from a root script and a systemd unit; rules.v4 is never touched.
 fw_dir="$(mktemp -d)"
@@ -210,7 +227,7 @@ mark="$(wc -l < "$log")"
 ) >/dev/null
 [[ -x "$fw_dir/minirail-firewall" ]] || fail "firewall script not installed executable"
 grep -qx 'MINIRAIL_PORT=8080' "$fw_dir/etc/firewall.env" || fail "firewall env missing MINIRAIL_PORT"
-for expected in 'After=docker.service' 'PartOf=docker.service' 'Type=oneshot' \
+for expected in 'Before=docker.service fail2ban.service' 'PartOf=docker.service' 'Type=oneshot' \
     "ExecStart=$fw_dir/minirail-firewall" 'WantedBy=multi-user.target'; do
     grep -qxF "$expected" "$fw_dir/minirail-firewall.service" || fail "firewall unit missing: $expected"
 done
