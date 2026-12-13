@@ -24,3 +24,4 @@ minirail
 # Python probe tests
 __pycache__/
 *.pyc
+.env

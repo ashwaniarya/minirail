@@ -2,7 +2,7 @@
 # End-to-end test for minirail with Docker + Caddy
 # Tests: create app, deploy, verify routing via Caddy, redeploy, delete
 
-set -e
+set -euo pipefail
 
 # MINIRAIL_PORT is the same setting run-local.sh writes into .env.local.
 # A value already exported by the caller wins over the file.
