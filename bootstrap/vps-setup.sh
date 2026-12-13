@@ -117,7 +117,7 @@ validate_inputs() {
         echo "ACME_EMAIL must look like name@example.com."
         exit 1
     fi
-    if ! [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
+    if ! [[ "$SSH_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
         echo "SSH_PORT must be a number from 1 to 65535."
         exit 1
     fi
@@ -397,6 +397,8 @@ write_env() {
     local password
     password="$(cat "$MINIRAIL_PASSWORD_FILE")"
     if [[ -f "$MINIRAIL_ENV_FILE" ]]; then
+        local addr_host
+        addr_host="$(sed -n 's/^ADDR=\(.*\):[0-9]*$/\1/p' "$MINIRAIL_ENV_FILE" | tail -n 1)"
         upsert_env_keys "$MINIRAIL_ENV_FILE" \
             "DOMAIN=${DOMAIN}" \
             "ACME_EMAIL=${ACME_EMAIL}" \
@@ -408,7 +410,7 @@ write_env() {
             "MINIRAIL_NET_IP_RANGE=${MINIRAIL_NET_IP_RANGE}" \
             "CADDY_ADMIN_URL=http://${CADDY_ADMIN_IP}:2019" \
             "APP_CPU_LIMIT=${APP_CPU_LIMIT}" \
-            "ADDR=:${MINIRAIL_PORT}" \
+            "ADDR=${addr_host}:${MINIRAIL_PORT}" \
             "MINIRAIL_PORT=${MINIRAIL_PORT}"
         echo "Keeping secrets already in ${MINIRAIL_ENV_FILE}"
         return 0

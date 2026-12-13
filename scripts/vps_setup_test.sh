@@ -327,6 +327,9 @@ fi
 rm -rf "$fw_dir"
 
 # A plain re-run keeps the console port of the first run; an explicit port updates app and firewall.
+if (DOMAIN=apps.example.com ACME_EMAIL=a@example.com SSH_PORT=02222 MINIRAIL_PORT=2222 validate_inputs) >/dev/null 2>&1; then
+    fail "vps-setup accepted SSH_PORT='02222'"
+fi
 port_dir="$(mktemp -d)"
 port_env_file="$port_dir/.env"
 install_with_port() {
@@ -359,6 +362,12 @@ for file in "$port_dir/firewall.env" "$port_env_file"; do
     grep -qx 'MINIRAIL_PORT=9100' "$file" || fail "explicit port not written to $file"
 done
 grep -qx 'ADDR=:9100' "$port_env_file" || fail "explicit port not written to ADDR"
+printf 'ADDR=127.0.0.1:9100\nMINIRAIL_PORT=9100\n' > "$port_env_file"
+install_with_port 9200
+grep -qx 'ADDR=127.0.0.1:9200' "$port_env_file" || fail "re-run dropped the ADDR host or did not update its port"
+printf 'ADDR=[::1]:9200\nMINIRAIL_PORT=9200\n' > "$port_env_file"
+install_with_port 9300
+grep -qx 'ADDR=\[::1\]:9300' "$port_env_file" || fail "re-run dropped the IPv6 ADDR host"
 rm -rf "$port_dir"
 
 # Platform files must be world-readable (Caddy runs with cap_drop ALL) even under umask 077.
