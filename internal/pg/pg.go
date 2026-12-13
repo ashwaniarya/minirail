@@ -19,6 +19,8 @@ const (
 	AppNetworkPort = "5432"
 )
 
+const appConnectionLimit = 20
+
 type Provisioner struct {
 	AdminURL string
 }
@@ -49,16 +51,18 @@ func (p Provisioner) Provision(ctx context.Context, appName string) (string, err
 
 func statements(role, password string, roleExists, databaseExists bool) []string {
 	quoted := pgx.Identifier{role}.Sanitize()
-	list := []string{fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s'", quoted, password)}
+	list := []string{fmt.Sprintf("CREATE ROLE %s LOGIN CONNECTION LIMIT %d PASSWORD '%s'", quoted, appConnectionLimit, password)}
 	if roleExists {
-		list = []string{fmt.Sprintf("ALTER ROLE %s WITH LOGIN PASSWORD '%s'", quoted, password)}
+		list = []string{fmt.Sprintf("ALTER ROLE %s WITH LOGIN CONNECTION LIMIT %d PASSWORD '%s'", quoted, appConnectionLimit, password)}
 	}
 	// The managed admin is not a superuser, so it must be a member of the role to make it a database owner.
 	list = append(list, fmt.Sprintf("GRANT %s TO CURRENT_USER", quoted))
 	if !databaseExists {
 		list = append(list, fmt.Sprintf("CREATE DATABASE %s OWNER %s", quoted, quoted))
 	}
-	return append(list, fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", quoted))
+	return append(list,
+		fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", quoted),
+		"REVOKE CONNECT ON DATABASE postgres FROM PUBLIC")
 }
 
 func appURL(adminURL, role, password string) (string, error) {
