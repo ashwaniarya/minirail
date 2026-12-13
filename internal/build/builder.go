@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -227,15 +228,38 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 	return nil
 }
 
+// resolveInside follows symlinks and refuses any path that leaves repoDir.
+func resolveInside(repoDir, rel string) (string, error) {
+	base, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join(base, rel))
+	if err != nil {
+		return "", err
+	}
+	if resolved != base && !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
+		return "", fmt.Errorf("%q resolves outside the repository", rel)
+	}
+	return resolved, nil
+}
+
 func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir string) (string, string, error) {
-	contextDir := filepath.Join(workDir, "repo", app.Root)
+	repoDir := filepath.Join(workDir, "repo")
+	contextDir, err := resolveInside(repoDir, app.Root)
+	if err != nil {
+		return "", "", fmt.Errorf("app root: %w", err)
+	}
 
 	imageTag := ImageRef(b.Registry, app.Name, sha)
 
 	// Check for Dockerfile
 	dockerfilePath := filepath.Join(contextDir, "Dockerfile")
-	if _, err := os.Stat(dockerfilePath); os.IsNotExist(err) {
+	if _, err := os.Lstat(dockerfilePath); os.IsNotExist(err) {
 		return "", "", fmt.Errorf("no Dockerfile found in %s (Railpack auto-detect not yet implemented)", app.Root)
+	}
+	if dockerfilePath, err = resolveInside(repoDir, filepath.Join(app.Root, "Dockerfile")); err != nil {
+		return "", "", fmt.Errorf("dockerfile: %w", err)
 	}
 
 	// Build image using Docker CLI
@@ -393,22 +417,29 @@ func gitAuthEnv(token string) []string {
 // LsRemote resolves a branch to a commit SHA using git ls-remote.
 func LsRemote(githubToken string) func(ctx context.Context, repo, branch string) (string, error) {
 	return func(ctx context.Context, repo, branch string) (string, error) {
-		cmd := exec.CommandContext(ctx, "git", "ls-remote", repo, branch)
+		cmd := exec.CommandContext(ctx, "git", "ls-remote", repo, "refs/heads/"+branch)
 		cmd.Env = append(os.Environ(), gitAuthEnv(githubToken)...)
 
-		output, err := cmd.CombinedOutput()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		output, err := cmd.Output()
 		if err != nil {
-			return "", fmt.Errorf("git ls-remote: %w: %s", err, output)
+			return "", fmt.Errorf("git ls-remote: %w: %s", err, stderr.Bytes())
 		}
-
-		// Parse output: "<sha>\trefs/heads/<branch>"
-		parts := bytes.Fields(output)
-		if len(parts) < 1 {
-			return "", fmt.Errorf("no commit found for branch %s", branch)
-		}
-
-		return string(parts[0]), nil
+		return parseLsRemote(output, branch)
 	}
+}
+
+// parseLsRemote expects "<sha>\trefs/heads/<branch>" and accepts only a full SHA.
+func parseLsRemote(output []byte, branch string) (string, error) {
+	parts := bytes.Fields(output)
+	if len(parts) < 1 {
+		return "", fmt.Errorf("no commit found for branch %s", branch)
+	}
+	if !apps.ValidSHA(string(parts[0])) {
+		return "", fmt.Errorf("ls-remote returned an invalid commit for branch %s", branch)
+	}
+	return string(parts[0]), nil
 }
 
 // Status returns a human-readable build status.
