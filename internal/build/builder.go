@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +39,11 @@ type BuildRecord struct {
 	ImageRef   string
 	Log        string
 }
+
+const (
+	maxBuildsPerApp    = 20
+	maxBuildOutputByte = 256 * 1024
+)
 
 // Builder handles building container images from git repositories.
 type Builder struct {
@@ -86,6 +92,7 @@ func (b *Builder) TriggerBuild(ctx context.Context, app apps.App, sha string) er
 		StartedAt: time.Now(),
 	}
 	b.builds[buildKey] = record
+	b.pruneBuilds(app.Name)
 	b.mu.Unlock()
 
 	// Build on a background context. The HTTP request must not own this work:
@@ -128,16 +135,57 @@ func (b *Builder) ListBuilds(appName string) []*BuildRecord {
 		}
 	}
 
-	// Sort by start time, newest first
-	for i := 0; i < len(builds)-1; i++ {
-		for j := i + 1; j < len(builds); j++ {
-			if builds[j].StartedAt.After(builds[i].StartedAt) {
-				builds[i], builds[j] = builds[j], builds[i]
-			}
-		}
-	}
+	sort.Slice(builds, func(i, j int) bool { return builds[i].StartedAt.After(builds[j].StartedAt) })
 
 	return builds
+}
+
+// pruneBuilds drops the oldest finished records of an app beyond maxBuildsPerApp.
+// Caller holds b.mu.
+func (b *Builder) pruneBuilds(appName string) {
+	var records []*BuildRecord
+	for _, record := range b.builds {
+		if record.AppName == appName {
+			records = append(records, record)
+		}
+	}
+	if len(records) <= maxBuildsPerApp {
+		return
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].StartedAt.After(records[j].StartedAt) })
+	for _, record := range records[maxBuildsPerApp:] {
+		if record.Status == StatusRunning || record.Status == StatusPending {
+			continue
+		}
+		delete(b.builds, buildKey(record.AppName, record.SHA))
+	}
+}
+
+// tailBuffer keeps only the last max bytes written, so a runaway build log
+// cannot exhaust control-plane memory.
+type tailBuffer struct {
+	mu   sync.Mutex
+	data []byte
+	max  int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.data = append(t.data, p...)
+	if len(t.data) > 2*t.max {
+		t.data = append([]byte(nil), t.data[len(t.data)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.data) > t.max {
+		return string(t.data[len(t.data)-t.max:])
+	}
+	return string(t.data)
 }
 
 func (b *Builder) executeBuild(ctx context.Context, app apps.App, sha string, record *BuildRecord) error {
@@ -264,15 +312,17 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 
 	// Build image using Docker CLI
 	log.Printf("Building image %s from %s", imageTag, contextDir)
-	var buildOutput bytes.Buffer
+	buildOutput := &tailBuffer{max: maxBuildOutputByte}
 	cmd := exec.CommandContext(ctx, "docker", "build",
+		"--shm-size", "256m",
+		"--ulimit", "nproc=4096:4096",
 		"-t", imageTag,
 		"-f", dockerfilePath,
 		contextDir,
 	)
 
-	cmd.Stdout = io.MultiWriter(os.Stdout, &buildOutput)
-	cmd.Stderr = io.MultiWriter(os.Stderr, &buildOutput)
+	cmd.Stdout = io.MultiWriter(os.Stdout, buildOutput)
+	cmd.Stderr = io.MultiWriter(os.Stderr, buildOutput)
 
 	if err := cmd.Run(); err != nil {
 		return "", buildOutput.String(), fmt.Errorf("docker build: %w", err)
@@ -296,8 +346,8 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 		}
 
 		pushCmd := exec.CommandContext(ctx, "docker", "push", imageTag)
-		pushCmd.Stdout = io.MultiWriter(os.Stdout, &buildOutput)
-		pushCmd.Stderr = io.MultiWriter(os.Stderr, &buildOutput)
+		pushCmd.Stdout = io.MultiWriter(os.Stdout, buildOutput)
+		pushCmd.Stderr = io.MultiWriter(os.Stderr, buildOutput)
 
 		if err := pushCmd.Run(); err != nil {
 			return "", buildOutput.String(), fmt.Errorf("docker push: %w", err)
