@@ -208,6 +208,49 @@ grep -qxF 'iptables -w -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP' <(tail -n +"$
 grep -qxF 'iptables -w -N DOCKER-USER' <(tail -n +"$((mark + 1))" "$log") \
     || fail "DOCKER-USER chain not created when missing"
 
+# DNS to the Oracle resolver is accepted above the DROP; only port 53 is opened.
+metadata_calls="$(tail -n +"$((mark + 1))" "$log")"
+for proto in tcp udp; do
+    dns_line="$(grep -nxF "iptables -w -I DOCKER-USER 1 -d 169.254.169.254 -p $proto --dport 53 -j ACCEPT" <<<"$metadata_calls" | cut -d: -f1)"
+    drop_line="$(grep -nxF 'iptables -w -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP' <<<"$metadata_calls" | cut -d: -f1)"
+    [[ -n "$dns_line" && -n "$drop_line" && "$dns_line" -gt "$drop_line" ]] \
+        || fail "$proto DNS ACCEPT must be inserted after the DROP so it sits above it"
+done
+if grep -E 'DOCKER-USER.*-j ACCEPT' <<<"$metadata_calls" | grep -vq -- '--dport 53'; then
+    fail "DOCKER-USER ACCEPT opens more than port 53"
+fi
+
+# Bad console ports are rejected before any iptables call.
+cat > "$bin/iptables" <<STUB
+#!/bin/sh
+echo "iptables \$*" >> "$log"
+exit 0
+STUB
+for bad_port in 80 1023 65536 abc 8080x; do
+    mark="$(wc -l < "$log")"
+    if PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT="$bad_port" bash "$root/bootstrap/minirail-firewall.sh" >/dev/null 2>&1; then
+        fail "firewall script accepted MINIRAIL_PORT='$bad_port'"
+    fi
+    [[ "$(wc -l < "$log")" -eq "$mark" ]] || fail "iptables called with MINIRAIL_PORT='$bad_port'"
+    if (DOMAIN=apps.example.com ACME_EMAIL=a@example.com SSH_PORT=22 MINIRAIL_PORT="$bad_port" validate_inputs) >/dev/null 2>&1; then
+        fail "vps-setup accepted MINIRAIL_PORT='$bad_port'"
+    fi
+done
+mark="$(wc -l < "$log")"
+if PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT=2222 SSH_PORT=2222 bash "$root/bootstrap/minirail-firewall.sh" >/dev/null 2>&1; then
+    fail "firewall script accepted MINIRAIL_PORT equal to SSH_PORT"
+fi
+[[ "$(wc -l < "$log")" -eq "$mark" ]] || fail "iptables called when MINIRAIL_PORT equals SSH_PORT"
+if (DOMAIN=apps.example.com ACME_EMAIL=a@example.com SSH_PORT=2222 MINIRAIL_PORT=2222 validate_inputs) >/dev/null 2>&1; then
+    fail "vps-setup accepted MINIRAIL_PORT equal to SSH_PORT"
+fi
+cat > "$bin/iptables" <<STUB
+#!/bin/sh
+echo "iptables \$*" >> "$log"
+[ "\$2" = "-C" ] && exit 1
+exit 0
+STUB
+
 # main applies the metadata block before any INPUT rule.
 mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables main >/dev/null 2>&1 || true
@@ -261,6 +304,7 @@ mark="$(wc -l < "$log")"
     MINIRAIL_FIREWALL_BIN="$fw_dir/minirail-firewall"
     MINIRAIL_FIREWALL_ENV="$fw_dir/etc/firewall.env"
     MINIRAIL_FIREWALL_UNIT="$fw_dir/minirail-firewall.service"
+    DOCKER_DROPIN_DIR="$fw_dir/docker.service.d"
     PATH="$bin:$PATH"
     MINIRAIL_FIREWALL=iptables
     install_firewall_service
@@ -268,8 +312,11 @@ mark="$(wc -l < "$log")"
 [[ -x "$fw_dir/minirail-firewall" ]] || fail "firewall script not installed executable"
 grep -qx 'MINIRAIL_PORT=8080' "$fw_dir/etc/firewall.env" || fail "firewall env missing MINIRAIL_PORT"
 for expected in 'Before=docker.service fail2ban.service' 'PartOf=docker.service' 'Type=oneshot' \
-    "ExecStart=$fw_dir/minirail-firewall" 'WantedBy=multi-user.target'; do
+    'RestartSec=5' "ExecStart=$fw_dir/minirail-firewall" 'WantedBy=multi-user.target'; do
     grep -qxF "$expected" "$fw_dir/minirail-firewall.service" || fail "firewall unit missing: $expected"
+done
+for expected in '[Service]' "EnvironmentFile=$fw_dir/etc/firewall.env" "ExecStartPre=$fw_dir/minirail-firewall"; do
+    grep -qxF "$expected" "$fw_dir/docker.service.d/minirail-firewall.conf" || fail "docker drop-in missing: $expected"
 done
 grep -q 'enable minirail-firewall' <(tail -n +"$((mark + 1))" "$log") || fail "firewall unit not enabled"
 [[ "$(cat "$fw_dir/rules.v4")" == "distro rules" ]] || fail "rules.v4 was modified"

@@ -13,6 +13,7 @@ CADDY_NET_IP="${CADDY_NET_IP:-172.30.254.2}"
 SSH_PORT="${SSH_PORT:-22}"
 
 main() {
+    validate_ports
     case "$MINIRAIL_FIREWALL" in
         iptables)
             block_tenant_metadata_access
@@ -27,6 +28,17 @@ main() {
             echo "WARNING: app containers can reach it and 169.254.169.254. Block both in your own firewall."
             ;;
     esac
+}
+
+validate_ports() {
+    if ! [[ "$MINIRAIL_PORT" =~ ^[0-9]{4,5}$ ]] || (( MINIRAIL_PORT < 1024 || MINIRAIL_PORT > 65535 )); then
+        echo "MINIRAIL_PORT must be a number from 1024 to 65535."
+        exit 1
+    fi
+    if [[ "$MINIRAIL_PORT" == "$SSH_PORT" ]]; then
+        echo "MINIRAIL_PORT must differ from SSH_PORT."
+        exit 1
+    fi
 }
 
 # apply_iptables_rules inserts ACCEPTs at the top of INPUT so they win
@@ -91,6 +103,13 @@ block_tenant_metadata_access() {
     if ! iptables -w -C DOCKER-USER -d 169.254.0.0/16 -j DROP 2>/dev/null; then
         iptables -w -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP
     fi
+    # Oracle's resolver lives inside the blocked range; keep DNS, not metadata HTTP.
+    local proto
+    for proto in tcp udp; do
+        if ! iptables -w -C DOCKER-USER -d 169.254.169.254 -p "$proto" --dport 53 -j ACCEPT 2>/dev/null; then
+            iptables -w -I DOCKER-USER 1 -d 169.254.169.254 -p "$proto" --dport 53 -j ACCEPT
+        fi
+    done
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

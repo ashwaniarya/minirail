@@ -20,7 +20,8 @@ admin_pass="${ADMIN_PASS:?set ADMIN_PASS}"
 caddy_admin_ip="${CADDY_ADMIN_IP:-172.30.255.2}"
 minirail_port="${MINIRAIL_PORT:-8080}"
 postgres_port="${POSTGRES_PORT:-5432}"
-work="${VPS_E2E_WORK:-/tmp/minirail-vps-e2e}"
+umask 077
+work="$(mktemp -d)"
 # Compose project for this test only: its volumes are <project>_pg_data etc.,
 # never the production minirail-platform_* volumes.
 e2e_project="${VPS_E2E_PROJECT:-minirail-e2e}"
@@ -59,6 +60,7 @@ cleanup_note() {
     if [[ -f "$work/minirail.pid" ]]; then
         kill "$(cat "$work/minirail.pid")" 2>/dev/null || true
     fi
+    rm -rf "$work"
 }
 
 trap cleanup_note EXIT
@@ -116,9 +118,7 @@ if port_is_busy "$postgres_port"; then
     exit 1
 fi
 
-rm -rf "$work"
 mkdir -p "$work/data" "$work/builds" "$(dirname "$evidence")"
-umask 077
 openssl rand -hex 24 > "$work/pg-password"
 chmod 600 "$work/pg-password"
 

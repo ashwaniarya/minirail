@@ -34,6 +34,7 @@ MINIRAIL_NET_IP_RANGE="${MINIRAIL_NET_IP_RANGE:-172.30.254.128/25}"
 MINIRAIL_FIREWALL_BIN="${MINIRAIL_FIREWALL_BIN:-/usr/local/sbin/minirail-firewall}"
 MINIRAIL_FIREWALL_ENV="${MINIRAIL_FIREWALL_ENV:-/etc/minirail/firewall.env}"
 MINIRAIL_FIREWALL_UNIT="${MINIRAIL_FIREWALL_UNIT:-/etc/systemd/system/minirail-firewall.service}"
+DOCKER_DROPIN_DIR="${DOCKER_DROPIN_DIR:-/etc/systemd/system/docker.service.d}"
 SSH_SOCKET_DROPIN_DIR="${SSH_SOCKET_DROPIN_DIR:-/etc/systemd/system/ssh.socket.d}"
 MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
 POSTGRES_HOST_PORT="${POSTGRES_PORT:-5432}"
@@ -108,6 +109,14 @@ validate_inputs() {
     fi
     if ! [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
         echo "SSH_PORT must be a number from 1 to 65535."
+        exit 1
+    fi
+    if ! [[ "$MINIRAIL_PORT" =~ ^[0-9]{4,5}$ ]] || (( MINIRAIL_PORT < 1024 || MINIRAIL_PORT > 65535 )); then
+        echo "MINIRAIL_PORT must be a number from 1024 to 65535."
+        exit 1
+    fi
+    if [[ "$MINIRAIL_PORT" == "$SSH_PORT" ]]; then
+        echo "MINIRAIL_PORT must differ from SSH_PORT."
         exit 1
     fi
 }
@@ -229,6 +238,7 @@ PartOf=docker.service
 Type=oneshot
 RemainAfterExit=yes
 Restart=on-failure
+RestartSec=5
 EnvironmentFile=${MINIRAIL_FIREWALL_ENV}
 ExecStart=${MINIRAIL_FIREWALL_BIN}
 
@@ -236,6 +246,10 @@ ExecStart=${MINIRAIL_FIREWALL_BIN}
 WantedBy=multi-user.target
 EOF
     chmod 644 "$MINIRAIL_FIREWALL_UNIT"
+    install -d -m 0755 "$DOCKER_DROPIN_DIR"
+    printf '[Service]\nEnvironmentFile=%s\nExecStartPre=%s\n' \
+        "$MINIRAIL_FIREWALL_ENV" "$MINIRAIL_FIREWALL_BIN" > "$DOCKER_DROPIN_DIR/minirail-firewall.conf"
+    chmod 644 "$DOCKER_DROPIN_DIR/minirail-firewall.conf"
     systemctl daemon-reload
     systemctl enable minirail-firewall
     systemctl restart minirail-firewall
