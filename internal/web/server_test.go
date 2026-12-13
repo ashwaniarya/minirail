@@ -10,6 +10,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -26,10 +27,10 @@ func TestVerifySignature(t *testing.T) {
 	validSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 
 	tests := []struct {
-		name      string
-		secret    string
-		body      []byte
-		header    string
+		name       string
+		secret     string
+		body       []byte
+		header     string
 		shouldPass bool
 	}{
 		{"valid signature", secret, body, validSig, true},
@@ -371,5 +372,128 @@ func TestMaxBytesHandler(t *testing.T) {
 
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("Large payload: got status %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
+func newAdminHandler() http.Handler {
+	server := &Server{Config: apps.Config{AdminPassword: "pw"}}
+	return server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+}
+
+func TestRequireAdminRejectsCrossSiteWrites(t *testing.T) {
+	handler := newAdminHandler()
+	tests := []struct {
+		name       string
+		method     string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{"cross-site fetch metadata", "POST", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"same-site fetch metadata", "POST", map[string]string{"Sec-Fetch-Site": "same-site"}, http.StatusForbidden},
+		{"same-origin fetch metadata", "POST", map[string]string{"Sec-Fetch-Site": "same-origin"}, http.StatusOK},
+		{"foreign origin header", "POST", map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
+		{"matching origin header", "POST", map[string]string{"Origin": "http://console.test"}, http.StatusOK},
+		{"no browser headers", "POST", nil, http.StatusOK},
+		{"cross-site GET is read-only", "GET", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, "http://console.test/apps/x/delete", nil)
+			req.SetBasicAuth("admin", "pw")
+			for key, value := range tt.headers {
+				req.Header.Set(key, value)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tt.wantStatus {
+				t.Errorf("got %d, want %d", rec.Code, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestRequireAdminThrottlesFailedLogins(t *testing.T) {
+	handler := newAdminHandler()
+	attempt := func(password string) int {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "203.0.113.9:4000"
+		req.SetBasicAuth("admin", password)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for range maxLoginFailures {
+		if code := attempt("wrong"); code != http.StatusUnauthorized {
+			t.Fatalf("failure: got %d, want 401", code)
+		}
+	}
+	if code := attempt("pw"); code != http.StatusTooManyRequests {
+		t.Errorf("blocked ip with right password: got %d, want 429", code)
+	}
+
+	other := httptest.NewRequest("GET", "/", nil)
+	other.RemoteAddr = "198.51.100.1:4000"
+	other.SetBasicAuth("admin", "pw")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, other)
+	if rec.Code != http.StatusOK {
+		t.Errorf("other ip: got %d, want 200", rec.Code)
+	}
+}
+
+func TestRequireAdminSetsSecurityHeaders(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	req.SetBasicAuth("admin", "pw")
+	newAdminHandler().ServeHTTP(rec, req)
+	for header, want := range map[string]string{
+		"X-Frame-Options":        "DENY",
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "no-referrer",
+	} {
+		if got := rec.Header().Get(header); got != want {
+			t.Errorf("%s: got %q, want %q", header, got, want)
+		}
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Error("missing strict Content-Security-Policy")
+	}
+}
+
+func TestWebhookDedupesDeliveryID(t *testing.T) {
+	server := &Server{Config: apps.Config{WebhookSecret: "s"}}
+	body := []byte(`{"zen":"x"}`)
+	mac := hmac.New(sha256.New, []byte("s"))
+	mac.Write(body)
+	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	send := func(id string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/webhook/github", bytes.NewReader(body))
+		req.Header.Set("X-GitHub-Event", "ping")
+		req.Header.Set("X-GitHub-Delivery", id)
+		req.Header.Set("X-Hub-Signature-256", sig)
+		rec := httptest.NewRecorder()
+		server.webhook(rec, req)
+		return rec
+	}
+	if rec := send("abc"); rec.Code != http.StatusOK {
+		t.Fatalf("first delivery: got %d", rec.Code)
+	}
+	if rec := send("abc"); rec.Code != http.StatusConflict {
+		t.Errorf("replayed delivery: got %d, want 409", rec.Code)
+	}
+	if rec := send("def"); rec.Code != http.StatusOK {
+		t.Errorf("new delivery: got %d", rec.Code)
+	}
+}
+
+func TestDeliveryLogIsBounded(t *testing.T) {
+	var log deliveryLog
+	for i := range maxRememberedDeliveries + 10 {
+		log.firstSeen(strconv.Itoa(i))
+	}
+	if len(log.seen) > maxRememberedDeliveries {
+		t.Errorf("remembered %d ids, cap %d", len(log.seen), maxRememberedDeliveries)
 	}
 }

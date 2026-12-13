@@ -29,3 +29,17 @@ func TestValidateHosts(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckHostsFree(t *testing.T) {
+	other := App{Name: "shop", Hosts: []string{"shop.example.org"}}
+	mine := App{Name: "blog", Hosts: []string{"blog.example.org"}}
+	if err := mine.CheckHostsFree("example.com", []App{other, mine}); err != nil {
+		t.Fatalf("own host rejected: %v", err)
+	}
+	for _, bad := range []string{"console.example.com", "shop.example.org", "shop.example.com"} {
+		mine.Hosts = []string{bad}
+		if err := mine.CheckHostsFree("example.com", []App{other, mine}); err == nil {
+			t.Errorf("host %q should be rejected", bad)
+		}
+	}
+}

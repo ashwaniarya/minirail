@@ -14,9 +14,12 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"minirail/internal/apps"
@@ -33,6 +36,15 @@ const (
 	routeRestoreAttempts = 5
 	routeRestorePause    = 2 * time.Second
 )
+
+const (
+	maxLoginFailures        = 5
+	loginFailureWindow      = 15 * time.Minute
+	maxTrackedClients       = 10000
+	maxRememberedDeliveries = 1024
+)
+
+const dashboardCSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 var errBadRequest = errors.New("bad request")
 
@@ -66,6 +78,102 @@ type Server struct {
 	DockerCLI   *docker.CLI
 	CaddyClient *caddy.Client
 	Provision   func(ctx context.Context, appName string) (string, error)
+
+	loginFailures loginThrottle
+	deliveries    deliveryLog
+}
+
+type failureWindow struct {
+	count int
+	start time.Time
+}
+
+type loginThrottle struct {
+	mu      sync.Mutex
+	clients map[string]failureWindow
+}
+
+func (t *loginThrottle) blocked(client string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	window, ok := t.clients[client]
+	if ok && time.Since(window.start) > loginFailureWindow {
+		delete(t.clients, client)
+		return false
+	}
+	return ok && window.count >= maxLoginFailures
+}
+
+func (t *loginThrottle) recordFailure(client string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.clients == nil || len(t.clients) >= maxTrackedClients {
+		t.clients = map[string]failureWindow{}
+	}
+	window := t.clients[client]
+	if window.count == 0 {
+		window.start = time.Now()
+	}
+	window.count++
+	t.clients[client] = window
+}
+
+func (t *loginThrottle) reset(client string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.clients, client)
+}
+
+type deliveryLog struct {
+	mu    sync.Mutex
+	seen  map[string]bool
+	order []string
+}
+
+func (d *deliveryLog) firstSeen(id string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.seen[id] {
+		return false
+	}
+	if d.seen == nil {
+		d.seen = map[string]bool{}
+	}
+	if len(d.order) >= maxRememberedDeliveries {
+		delete(d.seen, d.order[0])
+		d.order = d.order[1:]
+	}
+	d.seen[id] = true
+	d.order = append(d.order, id)
+	return true
+}
+
+// Caddy appends the real peer to X-Forwarded-For, so the last entry cannot be spoofed by the caller.
+func clientIP(r *http.Request) string {
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		parts := strings.Split(forwarded, ",")
+		return strings.TrimSpace(parts[len(parts)-1])
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func isCrossSiteWrite(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		return site != "same-origin" && site != "none"
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		parsed, err := url.Parse(origin)
+		return err != nil || parsed.Host != r.Host
+	}
+	return false
 }
 
 // Handler returns the HTTP handler.
@@ -94,15 +202,45 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	want := sha256.Sum256([]byte("admin:" + s.Config.AdminPassword))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, password, _ := r.BasicAuth()
+		header := w.Header()
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("Referrer-Policy", "no-referrer")
+		header.Set("Content-Security-Policy", dashboardCSP)
+
+		client := clientIP(r)
+		if s.loginFailures.blocked(client) {
+			http.Error(w, "too many failed logins, try again later", http.StatusTooManyRequests)
+			return
+		}
+		user, password, hasCredentials := r.BasicAuth()
 		got := sha256.Sum256([]byte(user + ":" + password))
 		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="minirail", charset="UTF-8"`)
+			if hasCredentials {
+				s.loginFailures.recordFailure(client)
+			}
+			header.Set("WWW-Authenticate", `Basic realm="minirail", charset="UTF-8"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		s.loginFailures.reset(client)
+		if isCrossSiteWrite(r) {
+			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) validateApp(app apps.App) error {
+	if err := app.Validate(); err != nil {
+		return err
+	}
+	allApps, err := s.Store.ListApps()
+	if err != nil {
+		return err
+	}
+	return app.CheckHostsFree(s.Config.Domain, allApps)
 }
 
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +288,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	app := parseAppForm(r)
-	if err := app.Validate(); err != nil {
+	if err := s.validateApp(app); err != nil {
 		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
 		return
 	}
@@ -301,7 +439,7 @@ func (s *Server) saveHostsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app.Hosts = apps.ParseHosts(r.PostFormValue("hosts"))
-	if err := app.Validate(); err != nil {
+	if err := s.validateApp(app); err != nil {
 		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
 		return
 	}
@@ -593,6 +731,11 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	if !verifySignature(s.Config.WebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
 		log.Printf("webhook: bad signature from %s", r.RemoteAddr)
 		http.Error(w, "bad signature", http.StatusUnauthorized)
+		return
+	}
+
+	if id := r.Header.Get("X-GitHub-Delivery"); id != "" && !s.deliveries.firstSeen(id) {
+		http.Error(w, "duplicate delivery", http.StatusConflict)
 		return
 	}
 

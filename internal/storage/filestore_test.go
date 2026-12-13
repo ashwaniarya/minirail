@@ -159,3 +159,22 @@ func TestUpdateExistingApp(t *testing.T) {
 		t.Errorf("ListApps after update: got %d apps, want 1", len(allApps))
 	}
 }
+
+func TestAppsFileIsPrivate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, AppsFileName)
+	if err := os.WriteFile(path, []byte("[]"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	store := &FileStore{DataDir: dir}
+	if err := store.SaveApp(apps.App{Name: "x", Repo: "https://github.com/o/r", Branch: "main", Type: apps.Web, Port: 80, Root: ".", Replicas: 1}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("apps.json mode %v, want 0600", info.Mode().Perm())
+	}
+}

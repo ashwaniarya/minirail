@@ -97,6 +97,23 @@ func (a App) Validate() error {
 	return errors.New("type must be web, worker or cron")
 }
 
+func (a App) CheckHostsFree(domain string, existing []App) error {
+	for _, host := range a.Hosts {
+		if host == "console."+domain {
+			return fmt.Errorf("hostname %q is reserved for the console", host)
+		}
+		for _, other := range existing {
+			if other.Name == a.Name {
+				continue
+			}
+			if host == Host(other.Name, domain) || slices.Contains(other.Hosts, host) {
+				return fmt.Errorf("hostname %q is already used by app %s", host, other.Name)
+			}
+		}
+	}
+	return nil
+}
+
 func validateReplicas(replicas int) error {
 	if replicas < 1 || replicas > 5 {
 		return errors.New("replicas must be between 1 and 5")

@@ -187,8 +187,11 @@ func (s *FileStore) saveAppsUnlocked(allApps []apps.App) error {
 		return fmt.Errorf("marshal apps: %w", err)
 	}
 
-	if err := os.WriteFile(appsFile, data, 0644); err != nil {
+	if err := os.WriteFile(appsFile, data, 0600); err != nil {
 		return fmt.Errorf("write apps: %w", err)
+	}
+	if err := os.Chmod(appsFile, 0600); err != nil {
+		return fmt.Errorf("chmod apps: %w", err)
 	}
 
 	return nil
