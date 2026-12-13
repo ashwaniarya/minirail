@@ -21,6 +21,9 @@ caddy_admin_ip="${CADDY_ADMIN_IP:-172.30.255.2}"
 minirail_port="${MINIRAIL_PORT:-8080}"
 postgres_port="${POSTGRES_PORT:-5432}"
 work="${VPS_E2E_WORK:-/tmp/minirail-vps-e2e}"
+# Compose project for this test only: its volumes are <project>_pg_data etc.,
+# never the production minirail-platform_* volumes.
+e2e_project="${VPS_E2E_PROJECT:-minirail-e2e}"
 evidence="${VPS_E2E_EVIDENCE:-/opt/cursor/artifacts/vps-e2e.txt}"
 
 say() { printf '%s\n' "$*"; }
@@ -56,6 +59,32 @@ cleanup_note() {
 
 trap cleanup_note EXIT
 
+# Container and network names are fixed by platform.compose.yml, so a host that
+# runs production minirail cannot also run this test. Refuse unless told so.
+owned_by_e2e() {
+    [[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null || true)" == "$e2e_project" ]]
+}
+prod_found=()
+for existing in minirail-caddy minirail-postgres; do
+    if docker inspect "$existing" >/dev/null 2>&1 && ! owned_by_e2e "$existing"; then
+        prod_found+=("container $existing")
+    fi
+done
+if docker network inspect minirail >/dev/null 2>&1 &&
+    [[ "$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' minirail)" != "$e2e_project" ]]; then
+    prod_found+=("network minirail")
+fi
+for existing in $(docker volume ls -q --filter name=minirail-platform_); do
+    prod_found+=("volume $existing")
+done
+if ((${#prod_found[@]})) && [[ "${VPS_E2E_CONFIRM_DESTROY:-}" != "destroy-minirail-on-this-host" ]]; then
+    say "Refusing to run: this host already has minirail platform resources:"
+    printf '  %s\n' "${prod_found[@]}"
+    say "This test deletes the minirail network and every container on it. Run it on a clean host,"
+    say "or set VPS_E2E_CONFIRM_DESTROY=destroy-minirail-on-this-host if you accept that."
+    exit 1
+fi
+
 say "Stopping a previous local stack so ports 80 and ${postgres_port} are free"
 docker compose -f "$root/docker-compose.local.yml" down --remove-orphans >/dev/null 2>&1 || true
 # Leftover app containers keep the minirail network alive and block compose.
@@ -65,7 +94,7 @@ if ((${#stale[@]})); then
 fi
 docker rm -f minirail-caddy minirail-postgres minirail-caddy-local minirail-postgres-local >/dev/null 2>&1 || true
 # A reused Postgres volume keeps the first password. This run generates a new one.
-docker volume rm minirail-platform_pg_data minirail-platform_caddy_data minirail-platform_caddy_config >/dev/null 2>&1 || true
+docker volume rm "${e2e_project}_pg_data" "${e2e_project}_caddy_data" "${e2e_project}_caddy_config" >/dev/null 2>&1 || true
 if [[ -f "$work/minirail.pid" ]]; then
     kill "$(cat "$work/minirail.pid")" 2>/dev/null || true
 fi
@@ -110,7 +139,7 @@ fi
 docker network rm minirail-caddy-admin >/dev/null 2>&1 || true
 
 say "Starting Caddy and Postgres from bootstrap/platform.compose.yml"
-docker compose --env-file "$work/compose.env" -f "$root/bootstrap/platform.compose.yml" up -d
+docker compose -p "$e2e_project" --env-file "$work/compose.env" -f "$root/bootstrap/platform.compose.yml" up -d
 
 postgres_healthy() {
     [[ "$(docker inspect -f '{{.State.Health.Status}}' minirail-postgres 2>/dev/null || true)" == "healthy" ]]

@@ -13,6 +13,8 @@ BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
 BACKUP_SYNC_COMMAND="${BACKUP_SYNC_COMMAND:-}"
 BACKUP_AGE_RECIPIENT="${BACKUP_AGE_RECIPIENT:-}"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+# Plaintext is written here, a sibling of BACKUP_DIR, so a sync of BACKUP_DIR never sees it.
+STAGING_DIR=""
 
 main() {
     require_encryption_for_sync
@@ -20,12 +22,14 @@ main() {
 
     umask 077
     mkdir -p "$BACKUP_DIR"
+    STAGING_DIR="$(mktemp -d "$(dirname "$BACKUP_DIR")/.backup-staging.XXXXXX")"
+    trap 'rm -rf "$STAGING_DIR"' EXIT
     
     backup_postgres
     backup_caddy_data
     backup_env
     backup_app_data
-    encrypt_archives
+    publish_archives
     cleanup_old_backups
     
     if [[ -n "$BACKUP_SYNC_COMMAND" ]]; then
@@ -46,21 +50,22 @@ require_encryption_for_sync() {
     fi
 }
 
-encrypt_archives() {
-    [[ -n "$BACKUP_AGE_RECIPIENT" ]] || return 0
-    echo "🔐 Encrypting archives with age..."
+publish_archives() {
     local plain_file
-    for plain_file in "$BACKUP_DIR"/*-"$TIMESTAMP".sql.gz "$BACKUP_DIR"/*-"$TIMESTAMP".tar.gz; do
+    for plain_file in "$STAGING_DIR"/*.gz; do
         [[ -f "$plain_file" ]] || continue
-        age -r "$BACKUP_AGE_RECIPIENT" -o "$plain_file.age" "$plain_file"
-        rm -f "$plain_file"
+        if [[ -n "$BACKUP_AGE_RECIPIENT" ]]; then
+            age -r "$BACKUP_AGE_RECIPIENT" -o "$BACKUP_DIR/$(basename "$plain_file").age" "$plain_file"
+        else
+            mv "$plain_file" "$BACKUP_DIR/"
+        fi
     done
 }
 
 backup_postgres() {
     echo "📦 Backing up PostgreSQL..."
     
-    local backup_file="$BACKUP_DIR/postgres-$TIMESTAMP.sql.gz"
+    local backup_file="$STAGING_DIR/postgres-$TIMESTAMP.sql.gz"
     
     docker exec minirail-postgres pg_dumpall -U postgres | gzip > "$backup_file"
     
@@ -77,16 +82,16 @@ backup_caddy_data() {
 
     # Caddy's files are root-owned and private, so tar runs as root in the
     # container and hands the archive back to the invoking user.
-    docker run --rm --volumes-from minirail-caddy:ro -v "$BACKUP_DIR:/backup" \
+    docker run --rm --volumes-from minirail-caddy:ro -v "$STAGING_DIR:/backup" \
         "$caddy_image" sh -c 'tar czf "/backup/$1" -C /data . && chown "$2" "/backup/$1"' \
         _ "$backup_file" "$(id -u):$(id -g)"
-    echo "   Caddy data backup: $(du -h "$BACKUP_DIR/$backup_file" | cut -f1) → $BACKUP_DIR/$backup_file"
+    echo "   Caddy data backup: $(du -h "$STAGING_DIR/$backup_file" | cut -f1)"
 }
 
 backup_env() {
     echo "📦 Backing up .env and Postgres password..."
 
-    local backup_file="$BACKUP_DIR/env-$TIMESTAMP.tar.gz"
+    local backup_file="$STAGING_DIR/env-$TIMESTAMP.tar.gz"
 
     tar czf "$backup_file" -C /opt/minirail .env postgres-password.txt
     echo "   Env backup: $(du -h "$backup_file" | cut -f1) → $backup_file"
@@ -95,7 +100,7 @@ backup_env() {
 backup_app_data() {
     echo "📦 Backing up app data..."
     
-    local backup_file="$BACKUP_DIR/app-data-$TIMESTAMP.tar.gz"
+    local backup_file="$STAGING_DIR/app-data-$TIMESTAMP.tar.gz"
     
     if [[ -d /opt/minirail/data ]]; then
         tar czf "$backup_file" -C /opt/minirail data
@@ -119,6 +124,12 @@ cleanup_old_backups() {
 # BACKUP_SYNC_COMMAND is any shell command that copies "$BACKUP_DIR" off
 # this box (rclone, rsync, restic, ...). It sees BACKUP_DIR and TIMESTAMP.
 sync_to_remote() {
+    local leftover
+    leftover="$(find "$BACKUP_DIR" -type f \( -name '*.gz' -o -name '*.sql' -o -name '*.tar' \) -print -quit)"
+    if [[ -n "$leftover" ]]; then
+        echo "Refusing off-box sync: plaintext archive in $BACKUP_DIR ($leftover). Encrypt or remove it." >&2
+        exit 1
+    fi
     echo "☁️  Running BACKUP_SYNC_COMMAND..."
     BACKUP_DIR="$BACKUP_DIR" TIMESTAMP="$TIMESTAMP" bash -c "$BACKUP_SYNC_COMMAND"
     echo "   Remote sync complete"

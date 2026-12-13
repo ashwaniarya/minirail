@@ -73,6 +73,8 @@ networks:
     ipam:
       config:
         - subnet: ${MINIRAIL_NET_SUBNET:-172.30.254.0/24}
+          # Dynamic IPs come from here, so they never take Caddy's fixed .2.
+          ip_range: ${MINIRAIL_NET_IP_RANGE:-172.30.254.128/25}
   caddy-admin:
     name: minirail-caddy-admin
     internal: true

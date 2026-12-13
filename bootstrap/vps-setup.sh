@@ -30,6 +30,10 @@ CADDY_ADMIN_IP="${CADDY_ADMIN_IP:-172.30.255.2}"
 CADDY_ADMIN_SUBNET="${CADDY_ADMIN_SUBNET:-172.30.255.0/29}"
 CADDY_NET_IP="${CADDY_NET_IP:-172.30.254.2}"
 MINIRAIL_NET_SUBNET="${MINIRAIL_NET_SUBNET:-172.30.254.0/24}"
+MINIRAIL_NET_IP_RANGE="${MINIRAIL_NET_IP_RANGE:-172.30.254.128/25}"
+RULES_V4_FILE="${RULES_V4_FILE:-/etc/iptables/rules.v4}"
+RULES_V6_FILE="${RULES_V6_FILE:-/etc/iptables/rules.v6}"
+SSH_SOCKET_DROPIN_DIR="${SSH_SOCKET_DROPIN_DIR:-/etc/systemd/system/ssh.socket.d}"
 MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
 POSTGRES_HOST_PORT="${POSTGRES_PORT:-5432}"
 MINIRAIL_USER="${MINIRAIL_USER:-minirail}"
@@ -67,6 +71,7 @@ main() {
     install_binary
     compose_up
     restrict_console_port
+    block_tenant_metadata_access
     install_systemd
     install_backup_timer
     echo "Bootstrap finished."
@@ -150,13 +155,15 @@ update_system() {
 install_docker() {
     if ! command -v docker >/dev/null 2>&1; then
         install -m 0755 -d /etc/apt/keyrings
-        local key_file actual_fingerprint
+        local key_file key_listing primary_key_count actual_fingerprint
         key_file="$(mktemp)"
         curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o "$key_file"
-        actual_fingerprint="$(gpg --show-keys --with-colons "$key_file" | awk -F: '/^fpr:/ {print $10}' | head -n 1)"
-        if [[ "$actual_fingerprint" != "$DOCKER_KEY_FINGERPRINT" ]]; then
+        key_listing="$(gpg --show-keys --with-colons "$key_file")"
+        primary_key_count="$(awk -F: '/^pub:/ {count++} END {print count+0}' <<<"$key_listing")"
+        actual_fingerprint="$(awk -F: '/^fpr:/ {print $10; exit}' <<<"$key_listing")"
+        if [[ "$primary_key_count" -ne 1 || "$actual_fingerprint" != "$DOCKER_KEY_FINGERPRINT" ]]; then
             rm -f "$key_file"
-            echo "Docker apt key fingerprint mismatch: ${actual_fingerprint:-none}."
+            echo "Docker apt key must be exactly one primary key ${DOCKER_KEY_FINGERPRINT}; got ${primary_key_count} key(s), first ${actual_fingerprint:-none}."
             exit 1
         fi
         install -m 0644 "$key_file" /etc/apt/keyrings/docker.asc
@@ -190,7 +197,7 @@ setup_firewall() {
             echo "Opening ports with iptables. ufw is not used."
             apt-get install -y iptables-persistent
             apply_iptables_rules
-            netfilter-persistent save
+            save_firewall_rules
             ;;
         ufw)
             echo "ufw requested. Skip this on Oracle Ubuntu images."
@@ -230,15 +237,69 @@ allow_port() {
 # dropped, for IPv4 and IPv6. App containers share the minirail network
 # but not Caddy's address.
 restrict_console_port() {
-    [[ "$MINIRAIL_FIREWALL" == "iptables" ]] || return 0
+    case "$MINIRAIL_FIREWALL" in
+        iptables) ;;
+        ufw)
+            ufw allow from "$CADDY_NET_IP" to any port "$MINIRAIL_PORT" proto tcp
+            return 0
+            ;;
+        *)
+            echo "WARNING: MINIRAIL_FIREWALL=${MINIRAIL_FIREWALL}: console port ${MINIRAIL_PORT} is NOT restricted on the host."
+            echo "WARNING: app containers can reach it. Block it from the minirail network yourself."
+            return 0
+            ;;
+    esac
     delete_console_port_rules iptables
     iptables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
     iptables -I INPUT 1 -s "$CADDY_NET_IP" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+    iptables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
     if command -v ip6tables >/dev/null 2>&1; then
         delete_console_port_rules ip6tables
         ip6tables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
+        ip6tables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
     fi
-    netfilter-persistent save
+    save_firewall_rules
+}
+
+# block_tenant_metadata_access drops container traffic to the cloud metadata
+# address (instance credentials). DOCKER-USER is checked before Docker's own
+# forwarding rules and survives Docker restarts.
+block_tenant_metadata_access() {
+    if [[ "$MINIRAIL_FIREWALL" == "none" ]]; then
+        echo "WARNING: MINIRAIL_FIREWALL=none: containers can reach 169.254.169.254. Block it in your own firewall."
+        return 0
+    fi
+    if ! iptables -C DOCKER-USER -d 169.254.169.254 -j DROP 2>/dev/null; then
+        iptables -I DOCKER-USER 1 -d 169.254.169.254 -j DROP
+    fi
+    if [[ "$MINIRAIL_FIREWALL" == "iptables" ]]; then
+        save_firewall_rules
+    fi
+}
+
+# save_firewall_rules persists only plain INPUT and DOCKER-USER rules. A full
+# netfilter-persistent save would also freeze Docker's own NAT and forward
+# rules and fail2ban's chains, which are recreated at boot.
+save_firewall_rules() {
+    save_filter_rules iptables-save "$RULES_V4_FILE"
+    if command -v ip6tables-save >/dev/null 2>&1; then
+        save_filter_rules ip6tables-save "$RULES_V6_FILE"
+    fi
+}
+
+save_filter_rules() {
+    local save_command="$1"
+    local target_file="$2"
+    local live_rules
+    live_rules="$("$save_command" -t filter)"
+    {
+        echo '*filter'
+        grep -E '^:INPUT ' <<<"$live_rules" || echo ':INPUT ACCEPT [0:0]'
+        echo ':DOCKER-USER - [0:0]'
+        grep -E '^-A (INPUT|DOCKER-USER) .* -j (ACCEPT|DROP|REJECT)( |$)' <<<"$live_rules" || true
+        echo 'COMMIT'
+    } > "$target_file.tmp"
+    mv "$target_file.tmp" "$target_file"
 }
 
 delete_console_port_rules() {
@@ -250,6 +311,17 @@ delete_console_port_rules() {
             "$firewall_command" ${rule/-A/-D}
         fi
     done < <("$firewall_command" -S INPUT)
+}
+
+# Under socket activation (Ubuntu 24.04) sshd ignores its Port line, so the
+# socket must listen on the new port too.
+set_ssh_socket_port() {
+    [[ "$SSH_PORT" != "22" ]] || return 0
+    systemctl is-active --quiet ssh.socket || return 0
+    mkdir -p "$SSH_SOCKET_DROPIN_DIR"
+    printf '[Socket]\nListenStream=\nListenStream=%s\n' "$SSH_PORT" > "$SSH_SOCKET_DROPIN_DIR/minirail.conf"
+    systemctl daemon-reload
+    systemctl restart ssh.socket
 }
 
 harden_ssh() {
@@ -266,7 +338,7 @@ harden_ssh() {
     fi
     printf 'Port %s\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' "$SSH_PORT" \
         > /etc/ssh/sshd_config.d/00-minirail.conf
-    if sshd -t; then
+    if sshd -t && set_ssh_socket_port; then
         systemctl reload ssh
     else
         rm -f /etc/ssh/sshd_config.d/00-minirail.conf
@@ -376,7 +448,9 @@ write_env() {
             "CADDY_ADMIN_IP=${CADDY_ADMIN_IP}" \
             "CADDY_ADMIN_SUBNET=${CADDY_ADMIN_SUBNET}" \
             "CADDY_NET_IP=${CADDY_NET_IP}" \
+            "TRUSTED_PROXIES=${CADDY_NET_IP}" \
             "MINIRAIL_NET_SUBNET=${MINIRAIL_NET_SUBNET}" \
+            "MINIRAIL_NET_IP_RANGE=${MINIRAIL_NET_IP_RANGE}" \
             "CADDY_ADMIN_URL=http://${CADDY_ADMIN_IP}:2019" \
             "APP_CPU_LIMIT=${APP_CPU_LIMIT}"
         echo "Keeping secrets already in ${MINIRAIL_ENV_FILE}"
@@ -404,7 +478,9 @@ PG_ADMIN_URL=postgresql://postgres:${password}@127.0.0.1:${POSTGRES_HOST_PORT}/p
 CADDY_ADMIN_IP=${CADDY_ADMIN_IP}
 CADDY_ADMIN_SUBNET=${CADDY_ADMIN_SUBNET}
 CADDY_NET_IP=${CADDY_NET_IP}
+TRUSTED_PROXIES=${CADDY_NET_IP}
 MINIRAIL_NET_SUBNET=${MINIRAIL_NET_SUBNET}
+MINIRAIL_NET_IP_RANGE=${MINIRAIL_NET_IP_RANGE}
 CADDY_ADMIN_URL=http://${CADDY_ADMIN_IP}:2019
 MINIRAIL_PORT=${MINIRAIL_PORT}
 DOCKER_CONFIG=/var/lib/minirail/docker
@@ -465,7 +541,25 @@ install_binary() {
     rm -f "$built"
 }
 
+# require_expected_network stops before compose tries to recreate a network
+# that still has containers attached. It never deletes anything.
+require_expected_network() {
+    local layout
+    layout="$(docker network inspect minirail -f '{{range .IPAM.Config}}{{.Subnet}}|{{.IPRange}} {{end}}' 2>/dev/null)" || return 0
+    if [[ "$layout" == *"${MINIRAIL_NET_SUBNET}|${MINIRAIL_NET_IP_RANGE} "* ]]; then
+        return 0
+    fi
+    echo "The Docker network 'minirail' exists but is not ${MINIRAIL_NET_SUBNET} with ip_range ${MINIRAIL_NET_IP_RANGE} (found: ${layout:-none})."
+    echo "Migrate by hand, then re-run this script:"
+    echo '  1. Remove app containers:  docker rm -f $(docker ps -aq --filter network=minirail)'
+    echo "  2. Remove the network:     docker network rm minirail"
+    echo "  3. Re-run vps-setup.sh. Caddy and Postgres are recreated; their volumes are kept."
+    echo "Apps stay down until the minirail console redeploys them."
+    return 1
+}
+
 compose_up() {
+    require_expected_network
     docker compose --env-file "$MINIRAIL_ENV_FILE" \
         -f "$MINIRAIL_PLATFORM_DIR/platform.compose.yml" up -d
     local container state

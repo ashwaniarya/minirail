@@ -78,6 +78,9 @@ fi
 if ! grep -q '^DOMAIN=other.example.com$' "$env_file"; then
     fail "second write_env did not update DOMAIN"
 fi
+if ! grep -qx 'TRUSTED_PROXIES=172.30.254.2' "$env_file"; then
+    fail "write_env did not set TRUSTED_PROXIES to the Caddy IP"
+fi
 rm -rf "$workdir"
 
 bin="$(mktemp -d)"
@@ -134,8 +137,26 @@ exit 0
 STUB
     chmod +x "$bin/$tool"
 done
-printf '#!/bin/sh\nexit 0\n' > "$bin/netfilter-persistent"
-chmod +x "$bin/netfilter-persistent"
+for tool in iptables-save ip6tables-save; do
+    cat > "$bin/$tool" <<'STUB'
+#!/bin/sh
+cat <<'RULES'
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+:DOCKER-USER - [0:0]
+:f2b-sshd - [0:0]
+-A INPUT -p tcp -m multiport --dports 22 -j f2b-sshd
+-A INPUT -p tcp -m tcp --dport 8080 -j DROP
+-A DOCKER-USER -d 169.254.169.254/32 -j DROP
+-A FORWARD -j DOCKER-USER
+COMMIT
+RULES
+STUB
+    chmod +x "$bin/$tool"
+done
+RULES_V4_FILE="$bin/rules.v4"
+RULES_V6_FILE="$bin/rules.v6"
 mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT=8080 restrict_console_port
 console_calls="$(tail -n +"$((mark + 1))" "$log")"
@@ -143,6 +164,7 @@ for expected in \
     'iptables -D INPUT -s 172.16.0.0/12 -p tcp -m tcp --dport 8080 -j ACCEPT' \
     'iptables -I INPUT 1 -p tcp --dport 8080 -j DROP' \
     "iptables -I INPUT 1 -s $CADDY_NET_IP -p tcp --dport 8080 -j ACCEPT" \
+    'iptables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT' \
     'ip6tables -I INPUT 1 -p tcp --dport 8080 -j DROP'; do
     grep -qxF "$expected" <<<"$console_calls" || fail "console port rules missing: $expected"
 done
@@ -154,6 +176,28 @@ accept_line="$(grep -n -- "-s $CADDY_NET_IP" <<<"$console_calls" | cut -d: -f1)"
 if [[ "$drop_line" -ge "$accept_line" ]]; then
     fail "Caddy ACCEPT must be inserted after DROP so it sits above it"
 fi
+loopback_line="$(grep -nxF 'iptables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT' <<<"$console_calls" | cut -d: -f1)"
+if [[ "$loopback_line" -le "$drop_line" ]]; then
+    fail "loopback ACCEPT must be inserted after DROP so it sits above it"
+fi
+grep -q 'DOCKER-USER -d 169.254.169.254' "$RULES_V4_FILE" || fail "saved rules lost the DOCKER-USER rule"
+grep -q -- '--dport 8080 -j DROP' "$RULES_V4_FILE" || fail "saved rules lost the console DROP"
+if grep -qE 'f2b|FORWARD' "$RULES_V4_FILE"; then
+    fail "saved rules include fail2ban or FORWARD entries"
+fi
+[[ "$(tail -n 1 "$RULES_V4_FILE")" == "COMMIT" ]] || fail "saved rules not terminated by COMMIT"
+
+# Metadata block: inserted once into DOCKER-USER when missing.
+cat > "$bin/iptables" <<STUB
+#!/bin/sh
+echo "iptables \$*" >> "$log"
+[ "\$1" = "-C" ] && exit 1
+exit 0
+STUB
+mark="$(wc -l < "$log")"
+PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables block_tenant_metadata_access
+grep -qxF 'iptables -I DOCKER-USER 1 -d 169.254.169.254 -j DROP' <(tail -n +"$((mark + 1))" "$log") \
+    || fail "metadata block not inserted into DOCKER-USER"
 
 if (DOMAIN="apps.example.com; rm -rf /" ACME_EMAIL=a@example.com; validate_inputs) >/dev/null 2>&1; then
     fail "validate_inputs accepted a bad DOMAIN"
@@ -168,6 +212,46 @@ PATH="$bin:$PATH" MINIRAIL_FIREWALL=none setup_firewall
 if tail -n +"$((mark + 1))" "$log" | grep -q iptables; then
     fail "firewall=none still called iptables"
 fi
+
+warning_output="$(MINIRAIL_FIREWALL=none restrict_console_port; MINIRAIL_FIREWALL=none block_tenant_metadata_access)"
+[[ "$(grep -c WARNING <<<"$warning_output")" -ge 3 ]] || fail "firewall=none did not warn about console port and metadata"
+
+ssh_dropin="$(mktemp -d)"
+printf '#!/bin/sh\nexit 0\n' > "$bin/systemctl"
+chmod +x "$bin/systemctl"
+PATH="$bin:$PATH" SSH_PORT=22 SSH_SOCKET_DROPIN_DIR="$ssh_dropin" set_ssh_socket_port
+[[ ! -e "$ssh_dropin/minirail.conf" ]] || fail "port 22 wrote a socket override"
+PATH="$bin:$PATH" SSH_PORT=2222 SSH_SOCKET_DROPIN_DIR="$ssh_dropin" set_ssh_socket_port
+grep -qx 'ListenStream=2222' "$ssh_dropin/minirail.conf" || fail "socket override missing ListenStream=2222"
+rm -rf "$ssh_dropin"
+
+network_layout="10.0.0.0/24|"
+cat > "$bin/docker" <<STUB
+#!/bin/sh
+[ "\$1" = network ] && [ "\$2" = inspect ] || exit 0
+[ -n "\$NETWORK_LAYOUT" ] || exit 1
+echo "\$NETWORK_LAYOUT "
+STUB
+chmod +x "$bin/docker"
+PATH="$bin:$PATH" NETWORK_LAYOUT="" require_expected_network || fail "absent network rejected"
+PATH="$bin:$PATH" NETWORK_LAYOUT="$MINIRAIL_NET_SUBNET|$MINIRAIL_NET_IP_RANGE" require_expected_network || fail "expected network rejected"
+if PATH="$bin:$PATH" NETWORK_LAYOUT="$network_layout" require_expected_network >/dev/null; then
+    fail "old network layout accepted"
+fi
+rm -f "$bin/docker"
+
+backup_functions="$(mktemp)"
+sed '/^main "\$@"$/d' "$root/bootstrap/backup.sh" > "$backup_functions"
+backup_dir="$(mktemp -d)"
+touch "$backup_dir/postgres-old.sql.gz"
+if (source "$backup_functions"; BACKUP_DIR="$backup_dir" BACKUP_SYNC_COMMAND=true sync_to_remote) >/dev/null 2>&1; then
+    fail "backup sync ran with a plaintext archive present"
+fi
+rm -f "$backup_dir/postgres-old.sql.gz"
+touch "$backup_dir/postgres-new.sql.gz.age"
+(source "$backup_functions"; BACKUP_DIR="$backup_dir" BACKUP_SYNC_COMMAND=true sync_to_remote) >/dev/null \
+    || fail "backup sync refused with only encrypted archives"
+rm -rf "$backup_dir" "$backup_functions"
 
 getent() { return 1; }
 export -f getent
