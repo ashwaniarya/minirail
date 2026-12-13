@@ -156,7 +156,7 @@ sudo grep '^ADMIN_PASSWORD=' /opt/minirail/.env
 | MINIRAIL_FIREWALL | What happens |
 |---|---|
 | `iptables` (default) | Host rules for 22, 80, 443. Use this on Oracle. |
-| `none` | Script does not touch the host firewall. Use the cloud firewall (a good fit for Hetzner). The console then listens on its port (default 8080) over plain HTTP on all interfaces, so the cloud firewall must block that port and allow only 22, 80, and 443, or the admin password travels in clear. |
+| `none` | The script applies only the DOCKER-USER rules: app containers cannot reach cloud metadata (169.254.0.0/16, DNS to 169.254.169.254 still works). It adds or changes no host INPUT rule, so the console port (default 8080, plain HTTP on all interfaces) stays open to app containers and to the network. Block that port for every source except loopback and the Caddy container address in your own host firewall. A cloud firewall alone is not enough, because it never sees container traffic. Allow only 22, 80, and 443 there so the admin password does not travel in clear. |
 | `ufw` | Runs ufw. Do not use this on Oracle Ubuntu images. |
 
 ```bash

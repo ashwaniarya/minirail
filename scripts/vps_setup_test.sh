@@ -258,6 +258,20 @@ PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables main >/dev/null 2>&1 || true
 first_call="$(tail -n +"$((mark + 1))" "$log" | grep -v ' -w -N ' | head -n 1)"
 [[ "$first_call" == *DOCKER-USER* ]] || fail "metadata rule not applied first: $first_call"
 
+# Mode none applies the container isolation rules and no host INPUT rule.
+mark="$(wc -l < "$log")"
+PATH="$bin:$PATH" MINIRAIL_FIREWALL=none bash "$root/bootstrap/minirail-firewall.sh" >/dev/null 2>&1 || fail "mode none failed"
+none_calls="$(tail -n +"$((mark + 1))" "$log")"
+grep -qxF 'iptables -w -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP' <<<"$none_calls" \
+    || fail "mode none did not block metadata in DOCKER-USER"
+for proto in tcp udp; do
+    grep -qxF "iptables -w -I DOCKER-USER 1 -d 169.254.169.254 -p $proto --dport 53 -j ACCEPT" <<<"$none_calls" \
+        || fail "mode none lost the $proto DNS exception"
+done
+if grep -q 'INPUT' <<<"$none_calls"; then
+    fail "mode none touched host INPUT"
+fi
+
 # An ip6tables failure still applies every IPv4 rule, then fails the script.
 cat > "$bin/ip6tables" <<STUB
 #!/bin/sh
@@ -398,8 +412,8 @@ fi
 mark="$(wc -l < "$log")"
 warning_output="$(PATH="$bin:$PATH" MINIRAIL_FIREWALL=none main)"
 [[ "$(grep -c WARNING <<<"$warning_output")" -ge 2 ]] || fail "firewall=none did not warn about console port and metadata"
-if tail -n +"$((mark + 1))" "$log" | grep -q iptables; then
-    fail "firewall script in none mode called iptables"
+if tail -n +"$((mark + 1))" "$log" | grep -q 'iptables.* INPUT'; then
+    fail "firewall script in none mode touched host INPUT"
 fi
 
 ssh_dropin="$(mktemp -d)"

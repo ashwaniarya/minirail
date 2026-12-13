@@ -24,8 +24,9 @@ main() {
             block_tenant_metadata_access
             ;;
         *)
-            echo "WARNING: MINIRAIL_FIREWALL=${MINIRAIL_FIREWALL}: console port ${MINIRAIL_PORT} is NOT restricted on the host."
-            echo "WARNING: app containers can reach it and 169.254.169.254. Block both in your own firewall."
+            block_tenant_metadata_access
+            echo "WARNING: MINIRAIL_FIREWALL=${MINIRAIL_FIREWALL}: metadata (169.254.0.0/16) is blocked for containers, but host INPUT is untouched."
+            echo "WARNING: console port ${MINIRAIL_PORT} is NOT restricted. App containers and the internet can reach it over plain HTTP. Block it for every source except loopback and ${CADDY_NET_IP} in your host firewall; a cloud firewall cannot see container traffic."
             ;;
     esac
 }

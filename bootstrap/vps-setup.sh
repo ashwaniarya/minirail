@@ -219,7 +219,8 @@ setup_firewall() {
             apply_ufw_rules
             ;;
         none)
-            echo "Host firewall unchanged."
+            echo "Host INPUT rules unchanged. Only the metadata block for containers is applied."
+            echo "You must block console port ${MINIRAIL_PORT} yourself on the host, for containers too."
             ;;
         *)
             echo "MINIRAIL_FIREWALL must be iptables, ufw, or none"
