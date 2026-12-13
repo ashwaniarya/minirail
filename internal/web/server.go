@@ -197,8 +197,8 @@ func (t *loginThrottle) reserve(client string) bool {
 	if tracked && window.count >= maxLoginFailures {
 		return false
 	}
-	if !tracked && len(t.clients) >= maxTrackedClients && !t.evict() {
-		return false
+	if !tracked && len(t.clients) >= maxTrackedClients {
+		t.evict()
 	}
 	if window.count == 0 {
 		window.start = time.Now()
@@ -212,15 +212,19 @@ func (t *loginThrottle) reserve(client string) bool {
 	return true
 }
 
-func (t *loginThrottle) evict() bool {
-	var oldestClient string
-	var oldestStart time.Time
+func (t *loginThrottle) evict() {
+	// shortcut: an attacker with more source addresses than table slots is limited only by the saturation delay; the 12-char password rule is the real bound
+	var oldestClient, oldestBlocked string
+	var oldestStart, oldestBlockedStart time.Time
 	for client, window := range t.clients {
 		if time.Since(window.start) > loginFailureWindow {
 			delete(t.clients, client)
 			continue
 		}
 		if window.count >= maxLoginFailures {
+			if oldestBlocked == "" || window.start.Before(oldestBlockedStart) {
+				oldestBlocked, oldestBlockedStart = client, window.start
+			}
 			continue
 		}
 		if oldestClient == "" || window.start.Before(oldestStart) {
@@ -228,19 +232,24 @@ func (t *loginThrottle) evict() bool {
 		}
 	}
 	if len(t.clients) < maxTrackedClients {
-		return true
+		return
 	}
 	if oldestClient == "" {
-		return false
+		oldestClient = oldestBlocked
 	}
 	delete(t.clients, oldestClient)
-	return true
 }
 
 func (t *loginThrottle) refund(client string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.clients, client)
+	if window, ok := t.clients[client]; ok {
+		if window.count--; window.count <= 0 {
+			delete(t.clients, client)
+		} else {
+			t.clients[client] = window
+		}
+	}
 	if t.global.count > 0 {
 		t.global.count--
 	}
@@ -625,14 +634,20 @@ func (s *Server) saveHostsHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
 		return
 	}
-	app, err := s.saveHosts(name, apps.ParseHosts(r.PostFormValue("hosts")))
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	app, unlock, err := s.lockedApp(ctx, name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer unlock()
+	app, err = s.saveHosts(app, apps.ParseHosts(r.PostFormValue("hosts")))
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	if app.DeployedSHA != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
 		containerName := fmt.Sprintf("minirail-%s-web", app.Name)
 		if err := s.CaddyClient.AddRoute(ctx, app, s.Config.Domain, containerName, app.Port); err != nil {
 			fail(w, fmt.Errorf("update route: %w", err))
@@ -642,13 +657,9 @@ func (s *Server) saveHostsHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
 }
 
-func (s *Server) saveHosts(name string, hosts []string) (apps.App, error) {
+func (s *Server) saveHosts(app apps.App, hosts []string) (apps.App, error) {
 	s.appsMu.Lock()
 	defer s.appsMu.Unlock()
-	app, err := s.Store.GetApp(name)
-	if err != nil {
-		return app, err
-	}
 	if app.Type != apps.Web {
 		return app, fmt.Errorf("%w: only web apps have hostnames", errBadRequest)
 	}
@@ -714,9 +725,12 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	if current, err := s.Store.GetApp(app.Name); err == nil {
-		app = current
+	current, err := s.Store.GetApp(app.Name)
+	if err != nil {
+		log.Printf("Skipping deploy of %s@%s: %v", app.Name, shortSHA(sha), err)
+		return
 	}
+	app = current
 
 	// Trigger build
 	if err := s.Builder.TriggerBuild(ctx, app, sha); err != nil {

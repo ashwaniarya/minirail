@@ -315,3 +315,70 @@ func holdAppLockSoUnexpectedDeployCannotReachNilBuilder(t *testing.T, server *Se
 		t.Fatal(err)
 	}
 }
+
+func TestLoginThrottleFullTableStillTracksNewClients(t *testing.T) {
+	var throttle loginThrottle
+	for i := range maxTrackedClients {
+		for range maxLoginFailures {
+			throttle.reserve("blocked-" + strconv.Itoa(i))
+		}
+	}
+	if !throttle.reserve("newcomer") {
+		t.Fatal("untracked client refused because the table was full")
+	}
+	if len(throttle.clients) != maxTrackedClients {
+		t.Errorf("tracking %d clients, want %d", len(throttle.clients), maxTrackedClients)
+	}
+	if _, kept := throttle.clients["newcomer"]; !kept {
+		t.Error("newcomer not tracked")
+	}
+}
+
+func TestLoginThrottleRefundKeepsEarlierFailures(t *testing.T) {
+	var throttle loginThrottle
+	throttle.reserve("client")
+	throttle.reserve("client")
+	throttle.refund("client")
+	if got := throttle.clients["client"].count; got != 1 {
+		t.Errorf("count after refund %d, want 1", got)
+	}
+	throttle.refund("client")
+	if _, kept := throttle.clients["client"]; kept {
+		t.Error("entry kept at zero")
+	}
+}
+
+func TestSaveHostsWaitsForTheAppLockAndSkipsMissingAppDeploy(t *testing.T) {
+	store, err := storage.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := apps.App{Name: "site", Repo: "https://github.com/o/r", Branch: "main", Root: ".", Type: apps.Web, Port: 80, Replicas: 1}
+	if err := store.SaveApp(app); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: store, Config: apps.Config{Domain: "example.com"}}
+	unlock, err := server.appLocks.lock(context.Background(), "site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	request := httptest.NewRequest("POST", "/apps/site/hosts", strings.NewReader("hosts=a.example.org")).WithContext(ctx)
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.SetPathValue("name", "site")
+	recorder := httptest.NewRecorder()
+	server.saveHostsHandler(recorder, request)
+	unlock()
+	if recorder.Code == http.StatusSeeOther {
+		t.Error("hosts saved while the app lock was held")
+	}
+	if saved, _ := store.GetApp("site"); len(saved.Hosts) != 0 {
+		t.Errorf("hosts written while locked: %v", saved.Hosts)
+	}
+
+	if err := store.DeleteApp("site"); err != nil {
+		t.Fatal(err)
+	}
+	server.deployBackgroundWithSHA(app, "0123456789abcdef0123456789abcdef01234567")
+}

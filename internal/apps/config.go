@@ -25,7 +25,10 @@ type Config struct {
 	DataDir        string
 }
 
-const minAdminPasswordLength = 12
+const (
+	minAdminPasswordLength = 12
+	minWebhookSecretLength = 16
+)
 
 // LoadConfig reads configuration from environment variables.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -72,6 +75,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if len(config.AdminPassword) < minAdminPasswordLength {
 		return Config{}, fmt.Errorf("ADMIN_PASSWORD must be at least %d characters", minAdminPasswordLength)
+	}
+	if len(config.WebhookSecret) < minWebhookSecretLength {
+		return Config{}, fmt.Errorf("WEBHOOK_SECRET must be at least %d characters", minWebhookSecretLength)
 	}
 
 	return config, nil
