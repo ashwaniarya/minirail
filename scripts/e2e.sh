@@ -25,6 +25,7 @@ if [ -z "${MINIRAIL_PORT:-}" ] && [ -n "${ADDR:-}" ]; then
     MINIRAIL_PORT="${ADDR##*:}"
 fi
 MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+[[ "$MINIRAIL_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "invalid MINIRAIL_PORT: $MINIRAIL_PORT" >&2; exit 1; }
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-80}"
 CADDY_ADMIN_PORT="${CADDY_ADMIN_PORT:-2019}"
 if [ -n "$caller_minirail_url" ]; then

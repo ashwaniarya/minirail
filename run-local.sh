@@ -113,6 +113,7 @@ if [ -z "${MINIRAIL_PORT:-}" ] && [ -n "${ADDR:-}" ]; then
 fi
 
 MINIRAIL_PORT="${MINIRAIL_PORT:-$default_minirail_port}"
+[[ "$MINIRAIL_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "invalid MINIRAIL_PORT: $MINIRAIL_PORT" >&2; exit 1; }
 POSTGRES_PORT="${POSTGRES_PORT:-$default_postgres_port}"
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-$default_caddy_http_port}"
 CADDY_ADMIN_PORT="${CADDY_ADMIN_PORT:-$default_caddy_admin_port}"
