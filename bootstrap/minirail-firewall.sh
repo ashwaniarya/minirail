@@ -50,15 +50,17 @@ allow_port() {
 # restrict_console_port makes the console port default-deny on the host:
 # every existing rule for it is removed, then only loopback and the Caddy
 # container address (fixed by platform.compose.yml) are accepted and the rest
-# is dropped, for IPv4 and IPv6. App containers share the minirail network
+# is dropped, for IPv4 and IPv6. IPv4 is applied first; an IPv6 error then
+# fails the script (fail closed) so systemd marks the unit failed. IPv6 is
+# skipped only when the kernel has no IPv6. App containers share the minirail network
 # but not Caddy's address.
 restrict_console_port() {
     delete_console_port_rules iptables
     iptables -w -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
     iptables -w -I INPUT 1 -s "$CADDY_NET_IP" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
     iptables -w -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
-    if command -v ip6tables >/dev/null 2>&1; then
-        restrict_console_port_v6 || echo "WARNING: ip6tables rules failed; IPv6 console port not restricted" >&2
+    if [[ -e "${MINIRAIL_IPV6_PROC:-/proc/net/if_inet6}" ]]; then
+        restrict_console_port_v6
     fi
 }
 
@@ -71,12 +73,14 @@ restrict_console_port_v6() {
 delete_console_port_rules() {
     local firewall_command="$1"
     local rule
+    local current_rules
+    current_rules="$("$firewall_command" -w -S INPUT)"
     while read -r rule; do
         if [[ "$rule" == "-A INPUT "*" --dport ${MINIRAIL_PORT} "* ]]; then
             # shellcheck disable=SC2086
             "$firewall_command" -w ${rule/-A/-D}
         fi
-    done < <("$firewall_command" -w -S INPUT)
+    done <<<"$current_rules"
 }
 
 # block_tenant_metadata_access drops container traffic to the link-local range

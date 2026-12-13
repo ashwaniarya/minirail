@@ -166,6 +166,9 @@ RULES
 STUB
     chmod +x "$bin/$tool"
 done
+ipv6_proc="$bin/if_inet6"
+touch "$ipv6_proc"
+export MINIRAIL_IPV6_PROC="$ipv6_proc"
 mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT=8080 restrict_console_port
 console_calls="$(tail -n +"$((mark + 1))" "$log")"
@@ -210,6 +213,43 @@ mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables main >/dev/null 2>&1 || true
 first_call="$(tail -n +"$((mark + 1))" "$log" | grep -v ' -w -N ' | head -n 1)"
 [[ "$first_call" == *DOCKER-USER* ]] || fail "metadata rule not applied first: $first_call"
+
+# An ip6tables failure still applies every IPv4 rule, then fails the script.
+cat > "$bin/ip6tables" <<STUB
+#!/bin/sh
+echo "ip6tables \$*" >> "$log"
+exit 1
+STUB
+cat > "$bin/iptables" <<STUB
+#!/bin/sh
+echo "iptables \$*" >> "$log"
+[ "\$2" = "-C" ] && exit 1
+exit 0
+STUB
+mark="$(wc -l < "$log")"
+if PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables bash "$root/bootstrap/minirail-firewall.sh" >/dev/null 2>&1; then
+    fail "main exited zero although ip6tables failed"
+fi
+v6_failure_calls="$(tail -n +"$((mark + 1))" "$log")"
+grep -qxF 'iptables -w -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP' <<<"$v6_failure_calls" \
+    || fail "metadata rule skipped after ip6tables failure"
+grep -qxF 'iptables -w -I INPUT 1 -p tcp --dport 8080 -j DROP' <<<"$v6_failure_calls" \
+    || fail "IPv4 console DROP skipped after ip6tables failure"
+cat > "$bin/ip6tables" <<STUB
+#!/bin/sh
+[ "\$2" = "-S" ] && exit 1
+exit 0
+STUB
+if PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables bash "$root/bootstrap/minirail-firewall.sh" >/dev/null 2>&1; then
+    fail "main exited zero although listing ip6tables rules failed"
+fi
+rm "$ipv6_proc"
+mark="$(wc -l < "$log")"
+PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables bash "$root/bootstrap/minirail-firewall.sh" >/dev/null 2>&1 || fail "main failed on a kernel without IPv6"
+if tail -n +"$((mark + 1))" "$log" | grep -q '^ip6tables'; then
+    fail "ip6tables called on a kernel without IPv6"
+fi
+touch "$ipv6_proc"
 
 # The firewall runs from a root script and a systemd unit; rules.v4 is never touched.
 fw_dir="$(mktemp -d)"
