@@ -183,28 +183,36 @@ func (t *loginThrottle) blocked(client string) bool {
 	return ok && window.count >= maxLoginFailures
 }
 
-func (t *loginThrottle) recordFailure(client string) {
+func (t *loginThrottle) reserve(client string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.global.count == 0 || time.Since(t.global.start) > loginFailureWindow {
-		t.global = failureWindow{start: time.Now()}
-	}
-	t.global.count++
 	if t.clients == nil {
 		t.clients = map[string]failureWindow{}
 	}
-	if _, tracked := t.clients[client]; !tracked && len(t.clients) >= maxTrackedClients {
-		t.evict()
+	window, tracked := t.clients[client]
+	if tracked && time.Since(window.start) > loginFailureWindow {
+		delete(t.clients, client)
+		window, tracked = failureWindow{}, false
 	}
-	window := t.clients[client]
+	if tracked && window.count >= maxLoginFailures {
+		return false
+	}
+	if !tracked && len(t.clients) >= maxTrackedClients && !t.evict() {
+		return false
+	}
 	if window.count == 0 {
 		window.start = time.Now()
 	}
 	window.count++
 	t.clients[client] = window
+	if t.global.count == 0 || time.Since(t.global.start) > loginFailureWindow {
+		t.global = failureWindow{start: time.Now()}
+	}
+	t.global.count++
+	return true
 }
 
-func (t *loginThrottle) evict() {
+func (t *loginThrottle) evict() bool {
 	var oldestClient string
 	var oldestStart time.Time
 	for client, window := range t.clients {
@@ -212,19 +220,30 @@ func (t *loginThrottle) evict() {
 			delete(t.clients, client)
 			continue
 		}
+		if window.count >= maxLoginFailures {
+			continue
+		}
 		if oldestClient == "" || window.start.Before(oldestStart) {
 			oldestClient, oldestStart = client, window.start
 		}
 	}
-	if len(t.clients) >= maxTrackedClients {
-		delete(t.clients, oldestClient)
+	if len(t.clients) < maxTrackedClients {
+		return true
 	}
+	if oldestClient == "" {
+		return false
+	}
+	delete(t.clients, oldestClient)
+	return true
 }
 
-func (t *loginThrottle) reset(client string) {
+func (t *loginThrottle) refund(client string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.clients, client)
+	if t.global.count > 0 {
+		t.global.count--
+	}
 }
 
 type deliveryLog struct {
@@ -344,20 +363,22 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			}
 		}
 		user, password, hasCredentials := r.BasicAuth()
-		got := sha256.Sum256([]byte(user + ":" + password))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			if s.loginFailures.blocked(client) {
+		reserved := false
+		if hasCredentials {
+			if reserved = s.loginFailures.reserve(client); !reserved {
 				http.Error(w, "too many failed logins, try again later", http.StatusTooManyRequests)
 				return
 			}
-			if hasCredentials {
-				s.loginFailures.recordFailure(client)
-			}
+		}
+		got := sha256.Sum256([]byte(user + ":" + password))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 			header.Set("WWW-Authenticate", `Basic realm="minirail", charset="UTF-8"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		s.loginFailures.reset(client)
+		if reserved {
+			s.loginFailures.refund(client)
+		}
 		if isCrossSiteWrite(r) {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
@@ -516,7 +537,26 @@ func (s *Server) appAction(action actionFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) lockedApp(ctx context.Context, name string) (apps.App, func(), error) {
+	unlock, err := s.appLocks.lock(ctx, name)
+	if err != nil {
+		return apps.App{}, nil, fmt.Errorf("wait for app lock: %w", err)
+	}
+	app, err := s.Store.GetApp(name)
+	if err != nil {
+		unlock()
+		return apps.App{}, nil, err
+	}
+	return app, unlock, nil
+}
+
 func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
+	app, unlock, err := s.lockedApp(ctx, app.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if app.Type != apps.Cron {
 		return fmt.Errorf("%w: only cron apps can run on demand", errBadRequest)
 	}
@@ -546,11 +586,6 @@ func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
 // deployed, recreates its container so the new values are live.
 func (s *Server) saveEnvHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	app, err := s.Store.GetApp(name)
-	if err != nil {
-		fail(w, err)
-		return
-	}
 	if err := r.ParseForm(); err != nil {
 		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
 		return
@@ -560,13 +595,19 @@ func (s *Server) saveEnvHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, fmt.Errorf("%w: %v", errBadRequest, err))
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	app, unlock, err := s.lockedApp(ctx, name)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer unlock()
 	if err := s.Store.SaveEnv(name, env); err != nil {
 		fail(w, err)
 		return
 	}
 	if app.DeployedSHA != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
 		imageRef := build.ImageRef(s.Config.Registry, app.Name, app.DeployedSHA)
 		if _, err := s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env); err != nil {
 			fail(w, fmt.Errorf("restart app with new environment: %w", err))
@@ -654,10 +695,10 @@ func (s *Server) deployBackground(app apps.App) {
 
 	log.Printf("Resolved %s to SHA %s", app.Branch, shortSHA(sha))
 
-	s.deployBackgroundWithSHA(app, sha, time.Time{})
+	s.deployBackgroundWithSHA(app, sha)
 }
 
-func (s *Server) deployBackgroundWithSHA(app apps.App, sha string, commitAt time.Time) {
+func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), deployLockWait)
 	entry := s.deployQueue.enqueue(app.Name, cancelWait)
 	unlock, err := s.appLocks.lock(waitCtx, app.Name)
@@ -675,10 +716,6 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string, commitAt time
 
 	if current, err := s.Store.GetApp(app.Name); err == nil {
 		app = current
-	}
-	if isStalePush(app, commitAt) {
-		log.Printf("Skipping deploy of %s@%s: older than the deployed commit", app.Name, shortSHA(sha))
-		return
 	}
 
 	// Trigger build
@@ -706,7 +743,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string, commitAt time
 			case build.StatusSucceeded:
 				log.Printf("Build succeeded for %s@%s, deploying...", app.Name, shortSHA(sha))
 				// Deploy the built image
-				if err := s.deployImage(ctx, app, record.ImageRef, sha, commitAt); err != nil {
+				if err := s.deployImage(ctx, app, record.ImageRef, sha); err != nil {
 					log.Printf("Deploy failed: %v", err)
 				} else {
 					log.Printf("Deploy succeeded for %s", app.Name)
@@ -720,7 +757,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string, commitAt time
 	}
 }
 
-func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha string, commitAt time.Time) error {
+func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha string) error {
 	log.Printf("Deploying image %s for %s", imageRef, app.Name)
 
 	env, err := s.Store.GetEnv(app.Name)
@@ -756,9 +793,6 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 	}
 	previousSHA := current.DeployedSHA
 	current.DeployedSHA = sha
-	if !commitAt.IsZero() {
-		current.DeployedCommitAt = commitAt
-	}
 	if err := s.Store.SaveApp(current); err != nil {
 		return err
 	}
@@ -768,14 +802,16 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 	return nil
 }
 
-func isStalePush(app apps.App, commitAt time.Time) bool {
-	return !commitAt.IsZero() && commitAt.Before(app.DeployedCommitAt)
-}
-
 func (s *Server) attachPostgres(ctx context.Context, app apps.App) error {
 	if s.Provision == nil {
 		return fmt.Errorf("postgres provisioning not configured")
 	}
+
+	app, unlock, err := s.lockedApp(ctx, app.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	dbURL, err := s.Provision(ctx, app.Name)
 	if err != nil {
@@ -995,11 +1031,6 @@ func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request, body []b
 		if app.Repo != repo || app.Branch != branch {
 			continue
 		}
-		commitAt, _ := time.Parse(time.RFC3339, event.HeadCommit.Timestamp)
-		if isStalePush(app, commitAt) {
-			log.Printf("webhook: ignoring stale push to %s@%s for %s", branch, event.After[:7], app.Name)
-			continue
-		}
 		if !headChecked {
 			resolve := s.ResolveBranchHead
 			if resolve == nil {
@@ -1025,7 +1056,7 @@ func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request, body []b
 		log.Printf("webhook: deploying %s from push to %s@%s", app.Name, branch, event.After[:7])
 
 		// Start deploy in background
-		go s.deployBackgroundWithSHA(app, event.After, commitAt)
+		go s.deployBackgroundWithSHA(app, event.After)
 	}
 
 	if matched == 0 {
@@ -1041,9 +1072,6 @@ type pushEvent struct {
 	Ref        string `json:"ref"`
 	After      string `json:"after"`
 	Deleted    bool   `json:"deleted"`
-	HeadCommit struct {
-		Timestamp string `json:"timestamp"`
-	} `json:"head_commit"`
 	Repository struct {
 		HTMLURL string `json:"html_url"`
 	} `json:"repository"`

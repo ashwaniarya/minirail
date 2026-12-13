@@ -25,10 +25,12 @@ type Config struct {
 	DataDir        string
 }
 
+const minAdminPasswordLength = 12
+
 // LoadConfig reads configuration from environment variables.
 func LoadConfig(getenv func(string) string) (Config, error) {
 	config := Config{
-		Addr:          getOrDefault(getenv, "ADDR", ":8080"),
+		Addr:          getOrDefault(getenv, "ADDR", "127.0.0.1:8080"),
 		Domain:        getenv("DOMAIN"),
 		Scheme:        getOrDefault(getenv, "SCHEME", "https"),
 		AdminPassword: getenv("ADMIN_PASSWORD"),
@@ -67,6 +69,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	if len(missing) > 0 {
 		return Config{}, fmt.Errorf("missing required env vars: %v", missing)
+	}
+	if len(config.AdminPassword) < minAdminPasswordLength {
+		return Config{}, fmt.Errorf("ADMIN_PASSWORD must be at least %d characters", minAdminPasswordLength)
 	}
 
 	return config, nil

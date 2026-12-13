@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/robfig/cron/v3"
 	corev1 "k8s.io/api/core/v1"
@@ -43,8 +42,6 @@ type App struct {
 	Postgres    bool
 	Valkey      bool
 	DeployedSHA string
-	// DeployedCommitAt is the signed commit time of the last webhook deploy; zero when unknown.
-	DeployedCommitAt time.Time
 	// Hosts are extra public hostnames that route to this web app, besides <name>.<domain>.
 	Hosts []string
 }

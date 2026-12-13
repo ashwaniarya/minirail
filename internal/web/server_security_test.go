@@ -6,11 +6,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,7 +49,7 @@ func TestClientIPTrustsForwardedHeaderOnlyFromProxyPeers(t *testing.T) {
 func TestLoginThrottleEvictsOldestInsteadOfWipingAll(t *testing.T) {
 	var throttle loginThrottle
 	for i := range maxTrackedClients + 5 {
-		throttle.recordFailure("client-" + strconv.Itoa(i))
+		throttle.reserve("client-" + strconv.Itoa(i))
 	}
 	if len(throttle.clients) != maxTrackedClients {
 		t.Errorf("tracking %d clients, want %d", len(throttle.clients), maxTrackedClients)
@@ -59,7 +62,7 @@ func TestLoginThrottleEvictsOldestInsteadOfWipingAll(t *testing.T) {
 func TestLoginThrottleGlobalCeiling(t *testing.T) {
 	var throttle loginThrottle
 	for i := range maxGlobalLoginFailures {
-		throttle.recordFailure("client-" + strconv.Itoa(i))
+		throttle.reserve("client-" + strconv.Itoa(i))
 	}
 	if !throttle.overCeiling() {
 		t.Error("ceiling not reported after global failures")
@@ -98,18 +101,19 @@ func signedPush(server *Server, id, body string) *httptest.ResponseRecorder {
 	return rec
 }
 
-func TestWebhookFailedDeliveryCanBeRetriedAndStalePushIsIgnored(t *testing.T) {
+func TestWebhookFailedDeliveryCanBeRetriedAndNonHeadPushIsIgnored(t *testing.T) {
 	store, err := storage.NewFileStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	deployedAt := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	app := apps.App{Name: "site", Repo: "https://github.com/o/r", Branch: "main", Type: apps.Web, Port: 80, Replicas: 1, DeployedCommitAt: deployedAt}
+	app := apps.App{Name: "site", Repo: "https://github.com/o/r", Branch: "main", Type: apps.Web, Port: 80, Replicas: 1}
 	if err := store.SaveApp(app); err != nil {
 		t.Fatal(err)
 	}
-	server := &Server{Config: apps.Config{WebhookSecret: "s"}, Store: store}
+	server := &Server{Config: apps.Config{WebhookSecret: "s"}, Store: store,
+		ResolveBranchHead: func(context.Context, string, string) (string, error) { return strings.Repeat("b", 40), nil }}
 	sha := strings.Repeat("a", 40)
+	holdAppLockSoUnexpectedDeployCannotReachNilBuilder(t, server)
 
 	if rec := signedPush(server, "d1", `{"ref":"refs/heads/main","after":"nothex"}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad payload: got %d", rec.Code)
@@ -118,9 +122,9 @@ func TestWebhookFailedDeliveryCanBeRetriedAndStalePushIsIgnored(t *testing.T) {
 		t.Error("failed delivery was recorded")
 	}
 
-	stale := `{"ref":"refs/heads/main","after":"` + sha + `","repository":{"html_url":"https://github.com/o/r"},"head_commit":{"timestamp":"2026-01-01T00:00:00Z"}}`
-	if rec := signedPush(server, "d2", stale); rec.Code != http.StatusNoContent {
-		t.Errorf("stale push: got %d, want 204", rec.Code)
+	nonHead := `{"ref":"refs/heads/main","after":"` + sha + `","repository":{"html_url":"https://github.com/o/r"}}`
+	if rec := signedPush(server, "d2", nonHead); rec.Code != http.StatusNoContent {
+		t.Errorf("non-head push: got %d, want 204", rec.Code)
 	}
 	if !server.deliveries.seenBefore("d2") {
 		t.Error("handled delivery not recorded")
@@ -130,10 +134,10 @@ func TestWebhookFailedDeliveryCanBeRetriedAndStalePushIsIgnored(t *testing.T) {
 func TestBlockedClientIsRejectedEvenWithCorrectPassword(t *testing.T) {
 	server := &Server{Config: apps.Config{AdminPassword: "pw"}, saturationDelay: func(context.Context) error { return nil }}
 	for range maxLoginFailures {
-		server.loginFailures.recordFailure("203.0.113.9")
+		server.loginFailures.reserve("203.0.113.9")
 	}
 	for i := range maxGlobalLoginFailures {
-		server.loginFailures.recordFailure("client-" + strconv.Itoa(i))
+		server.loginFailures.reserve("client-" + strconv.Itoa(i))
 	}
 	handler := server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	for address, want := range map[string]int{"203.0.113.9:1": http.StatusTooManyRequests, "198.51.100.1:1": http.StatusOK} {
@@ -164,7 +168,7 @@ func TestSaturationDelayFiresOnlyOverCeiling(t *testing.T) {
 		t.Fatalf("delay fired %d times below the ceiling", delays)
 	}
 	for i := range maxGlobalLoginFailures {
-		server.loginFailures.recordFailure("client-" + strconv.Itoa(i))
+		server.loginFailures.reserve("client-" + strconv.Itoa(i))
 	}
 	attempt("pw")
 	attempt("wrong")
@@ -185,6 +189,7 @@ func TestWebhookIgnoresPushThatIsNotBranchHead(t *testing.T) {
 	head := strings.Repeat("b", 40)
 	server := &Server{Config: apps.Config{WebhookSecret: "s"}, Store: store,
 		ResolveBranchHead: func(context.Context, string, string) (string, error) { return head, nil }}
+	holdAppLockSoUnexpectedDeployCannotReachNilBuilder(t, server)
 	push := `{"ref":"refs/heads/main","after":"` + strings.Repeat("a", 40) + `","repository":{"html_url":"https://github.com/o/r"}}`
 	if rec := signedPush(server, "d1", push); rec.Code != http.StatusNoContent {
 		t.Errorf("non-head push: got %d, want 204", rec.Code)
@@ -212,5 +217,101 @@ func TestDeployLockWaitIsBoundedAndNewerQueuedDeployReplacesOlder(t *testing.T) 
 	queue.enqueue("site", cancelNewer)
 	if olderCtx.Err() == nil {
 		t.Error("older queued deploy was not cancelled")
+	}
+}
+
+func TestLoginThrottleParallelWrongGuessesAreCapped(t *testing.T) {
+	server := &Server{Config: apps.Config{AdminPassword: "pw"}}
+	handler := server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	var tooMany atomic.Int32
+	var group sync.WaitGroup
+	for range 50 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			req := httptest.NewRequest("GET", "/", nil)
+			req.RemoteAddr = "203.0.113.9:1"
+			req.SetBasicAuth("admin", "wrong")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code == http.StatusTooManyRequests {
+				tooMany.Add(1)
+			}
+		}()
+	}
+	group.Wait()
+	if got := tooMany.Load(); got < int32(50-maxLoginFailures) {
+		t.Errorf("only %d of 50 parallel guesses were refused, want at least %d", got, 50-maxLoginFailures)
+	}
+}
+
+func TestLoginThrottleNeverEvictsBlockedClients(t *testing.T) {
+	var throttle loginThrottle
+	for range maxLoginFailures {
+		throttle.reserve("attacker")
+	}
+	for i := range maxTrackedClients {
+		throttle.reserve("client-" + strconv.Itoa(i))
+	}
+	if !throttle.blocked("attacker") {
+		t.Error("blocked client was evicted")
+	}
+}
+
+func TestEnvSaveAttachAndCronRunWaitForTheAppLock(t *testing.T) {
+	store, err := storage.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := apps.App{Name: "site", Repo: "https://github.com/o/r", Branch: "main", Type: apps.Web, Port: 80, Replicas: 1}
+	if err := store.SaveApp(app); err != nil {
+		t.Fatal(err)
+	}
+	provisionCalls := 0
+	server := &Server{Store: store, Provision: func(context.Context, string) (string, error) {
+		provisionCalls++
+		return "postgres://x", nil
+	}}
+	unlock, err := server.appLocks.lock(context.Background(), "site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	shortContext := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 50*time.Millisecond)
+	}
+
+	ctx, cancel := shortContext()
+	defer cancel()
+	request := httptest.NewRequest("POST", "/apps/site/env", strings.NewReader("env=A%3D1")).WithContext(ctx)
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.SetPathValue("name", "site")
+	recorder := httptest.NewRecorder()
+	server.saveEnvHandler(recorder, request)
+	if recorder.Code == http.StatusSeeOther {
+		t.Error("env save ran while the app lock was held")
+	}
+	if env, _ := store.GetEnv("site"); len(env) != 0 {
+		t.Errorf("env written while locked: %v", env)
+	}
+
+	ctx, cancel = shortContext()
+	defer cancel()
+	if err := server.attachPostgres(ctx, app); !errors.Is(err, context.DeadlineExceeded) || provisionCalls != 0 {
+		t.Errorf("attach must wait for the lock: err=%v provisionCalls=%d", err, provisionCalls)
+	}
+
+	ctx, cancel = shortContext()
+	defer cancel()
+	if err := server.runCronNow(ctx, app); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("cron run must wait for the lock: err=%v", err)
+	}
+}
+
+func holdAppLockSoUnexpectedDeployCannotReachNilBuilder(t *testing.T, server *Server) {
+	t.Helper()
+	if _, err := server.appLocks.lock(context.Background(), "site"); err != nil {
+		t.Fatal(err)
 	}
 }
