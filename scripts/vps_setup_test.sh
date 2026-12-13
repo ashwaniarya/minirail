@@ -5,6 +5,8 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck disable=SC1091
 source "$root/bootstrap/vps-setup.sh"
+# shellcheck disable=SC1091
+source "$root/bootstrap/minirail-firewall.sh"
 
 fail() {
     echo "FAIL: $*" >&2
@@ -155,8 +157,6 @@ RULES
 STUB
     chmod +x "$bin/$tool"
 done
-RULES_V4_FILE="$bin/rules.v4"
-RULES_V6_FILE="$bin/rules.v6"
 mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT=8080 restrict_console_port
 console_calls="$(tail -n +"$((mark + 1))" "$log")"
@@ -165,7 +165,8 @@ for expected in \
     'iptables -I INPUT 1 -p tcp --dport 8080 -j DROP' \
     "iptables -I INPUT 1 -s $CADDY_NET_IP -p tcp --dport 8080 -j ACCEPT" \
     'iptables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT' \
-    'ip6tables -I INPUT 1 -p tcp --dport 8080 -j DROP'; do
+    'ip6tables -I INPUT 1 -p tcp --dport 8080 -j DROP' \
+    'ip6tables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACCEPT'; do
     grep -qxF "$expected" <<<"$console_calls" || fail "console port rules missing: $expected"
 done
 if grep -q -- '-D INPUT.*dport 443' <<<"$console_calls"; then
@@ -180,14 +181,8 @@ loopback_line="$(grep -nxF 'iptables -I INPUT 1 -i lo -p tcp --dport 8080 -j ACC
 if [[ "$loopback_line" -le "$drop_line" ]]; then
     fail "loopback ACCEPT must be inserted after DROP so it sits above it"
 fi
-grep -q 'DOCKER-USER -d 169.254.169.254' "$RULES_V4_FILE" || fail "saved rules lost the DOCKER-USER rule"
-grep -q -- '--dport 8080 -j DROP' "$RULES_V4_FILE" || fail "saved rules lost the console DROP"
-if grep -qE 'f2b|FORWARD' "$RULES_V4_FILE"; then
-    fail "saved rules include fail2ban or FORWARD entries"
-fi
-[[ "$(tail -n 1 "$RULES_V4_FILE")" == "COMMIT" ]] || fail "saved rules not terminated by COMMIT"
 
-# Metadata block: inserted once into DOCKER-USER when missing.
+# Metadata block: link-local range inserted once into DOCKER-USER when missing.
 cat > "$bin/iptables" <<STUB
 #!/bin/sh
 echo "iptables \$*" >> "$log"
@@ -195,9 +190,53 @@ echo "iptables \$*" >> "$log"
 exit 0
 STUB
 mark="$(wc -l < "$log")"
-PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables block_tenant_metadata_access
-grep -qxF 'iptables -I DOCKER-USER 1 -d 169.254.169.254 -j DROP' <(tail -n +"$((mark + 1))" "$log") \
+PATH="$bin:$PATH" block_tenant_metadata_access
+grep -qxF 'iptables -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP' <(tail -n +"$((mark + 1))" "$log") \
     || fail "metadata block not inserted into DOCKER-USER"
+
+# The firewall runs from a root script and a systemd unit; rules.v4 is never touched.
+fw_dir="$(mktemp -d)"
+printf 'distro rules\n' > "$fw_dir/rules.v4"
+printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$log" > "$bin/systemctl"
+chmod +x "$bin/systemctl"
+mark="$(wc -l < "$log")"
+(
+    MINIRAIL_FIREWALL_BIN="$fw_dir/minirail-firewall"
+    MINIRAIL_FIREWALL_ENV="$fw_dir/etc/firewall.env"
+    MINIRAIL_FIREWALL_UNIT="$fw_dir/minirail-firewall.service"
+    PATH="$bin:$PATH"
+    MINIRAIL_FIREWALL=iptables
+    install_firewall_service
+) >/dev/null
+[[ -x "$fw_dir/minirail-firewall" ]] || fail "firewall script not installed executable"
+grep -qx 'MINIRAIL_PORT=8080' "$fw_dir/etc/firewall.env" || fail "firewall env missing MINIRAIL_PORT"
+for expected in 'After=docker.service' 'PartOf=docker.service' 'Type=oneshot' \
+    "ExecStart=$fw_dir/minirail-firewall" 'WantedBy=multi-user.target'; do
+    grep -qxF "$expected" "$fw_dir/minirail-firewall.service" || fail "firewall unit missing: $expected"
+done
+grep -q 'enable minirail-firewall' <(tail -n +"$((mark + 1))" "$log") || fail "firewall unit not enabled"
+[[ "$(cat "$fw_dir/rules.v4")" == "distro rules" ]] || fail "rules.v4 was modified"
+if grep -rn 'rules\.v[46]\|iptables-save' "$root/bootstrap/vps-setup.sh" "$root/bootstrap/minirail-firewall.sh" \
+    | grep -v '^[^:]*:[0-9]*:#' | grep -q .; then
+    fail "setup scripts still reference rules.v4/rules.v6 or iptables-save outside comments"
+fi
+rm -rf "$fw_dir"
+
+# Platform files must be world-readable (Caddy runs with cap_drop ALL) even under umask 077.
+platform_dir="$(mktemp -d)"
+printf '#!/bin/sh\nexit 0\n' > "$bin/chown"
+chmod +x "$bin/chown"
+(
+    umask 077
+    MINIRAIL_PLATFORM_DIR="$platform_dir"
+    PATH="$bin:$PATH"
+    install_platform_files
+)
+for file in platform.compose.yml Caddyfile Caddyfile.http; do
+    [[ "$(stat -c %a "$platform_dir/$file" 2>/dev/null || stat -f %Lp "$platform_dir/$file")" == "644" ]] \
+        || fail "$file is not mode 0644"
+done
+rm -rf "$platform_dir"
 
 if (DOMAIN="apps.example.com; rm -rf /" ACME_EMAIL=a@example.com; validate_inputs) >/dev/null 2>&1; then
     fail "validate_inputs accepted a bad DOMAIN"
@@ -208,13 +247,11 @@ fi
 (DOMAIN=apps.example.com ACME_EMAIL=owner@example.com; validate_inputs) || fail "validate_inputs rejected valid input"
 
 mark="$(wc -l < "$log")"
-PATH="$bin:$PATH" MINIRAIL_FIREWALL=none setup_firewall
+warning_output="$(PATH="$bin:$PATH" MINIRAIL_FIREWALL=none main)"
+[[ "$(grep -c WARNING <<<"$warning_output")" -ge 2 ]] || fail "firewall=none did not warn about console port and metadata"
 if tail -n +"$((mark + 1))" "$log" | grep -q iptables; then
-    fail "firewall=none still called iptables"
+    fail "firewall script in none mode called iptables"
 fi
-
-warning_output="$(MINIRAIL_FIREWALL=none restrict_console_port; MINIRAIL_FIREWALL=none block_tenant_metadata_access)"
-[[ "$(grep -c WARNING <<<"$warning_output")" -ge 3 ]] || fail "firewall=none did not warn about console port and metadata"
 
 ssh_dropin="$(mktemp -d)"
 printf '#!/bin/sh\nexit 0\n' > "$bin/systemctl"

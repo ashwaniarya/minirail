@@ -31,8 +31,9 @@ CADDY_ADMIN_SUBNET="${CADDY_ADMIN_SUBNET:-172.30.255.0/29}"
 CADDY_NET_IP="${CADDY_NET_IP:-172.30.254.2}"
 MINIRAIL_NET_SUBNET="${MINIRAIL_NET_SUBNET:-172.30.254.0/24}"
 MINIRAIL_NET_IP_RANGE="${MINIRAIL_NET_IP_RANGE:-172.30.254.128/25}"
-RULES_V4_FILE="${RULES_V4_FILE:-/etc/iptables/rules.v4}"
-RULES_V6_FILE="${RULES_V6_FILE:-/etc/iptables/rules.v6}"
+MINIRAIL_FIREWALL_BIN="${MINIRAIL_FIREWALL_BIN:-/usr/local/sbin/minirail-firewall}"
+MINIRAIL_FIREWALL_ENV="${MINIRAIL_FIREWALL_ENV:-/etc/minirail/firewall.env}"
+MINIRAIL_FIREWALL_UNIT="${MINIRAIL_FIREWALL_UNIT:-/etc/systemd/system/minirail-firewall.service}"
 SSH_SOCKET_DROPIN_DIR="${SSH_SOCKET_DROPIN_DIR:-/etc/systemd/system/ssh.socket.d}"
 MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
 POSTGRES_HOST_PORT="${POSTGRES_PORT:-5432}"
@@ -70,8 +71,6 @@ main() {
     install_platform_files
     install_binary
     compose_up
-    restrict_console_port
-    block_tenant_metadata_access
     install_systemd
     install_backup_timer
     echo "Bootstrap finished."
@@ -195,9 +194,6 @@ setup_firewall() {
     case "$MINIRAIL_FIREWALL" in
         iptables)
             echo "Opening ports with iptables. ufw is not used."
-            apt-get install -y iptables-persistent
-            apply_iptables_rules
-            save_firewall_rules
             ;;
         ufw)
             echo "ufw requested. Skip this on Oracle Ubuntu images."
@@ -211,106 +207,37 @@ setup_firewall() {
             return 1
             ;;
     esac
+    install_firewall_service
 }
 
-# apply_iptables_rules inserts ACCEPTs at the top of INPUT so they win
-# against a later REJECT. Re-running does not duplicate rules.
-apply_iptables_rules() {
-    allow_port tcp "$SSH_PORT"
-    allow_port tcp 80
-    allow_port tcp 443
-    allow_port udp 443
-}
+# The rules live in a root-owned script that a systemd unit re-runs after
+# every Docker start. Nothing here edits /etc/iptables/rules.v4, so the
+# distro's own chains are left alone.
+install_firewall_service() {
+    install -d -m 0755 "$(dirname "$MINIRAIL_FIREWALL_ENV")"
+    install -m 0755 "$SCRIPT_DIR/minirail-firewall.sh" "$MINIRAIL_FIREWALL_BIN"
+    printf 'MINIRAIL_FIREWALL=%s\nMINIRAIL_PORT=%s\nCADDY_NET_IP=%s\nSSH_PORT=%s\n' \
+        "$MINIRAIL_FIREWALL" "$MINIRAIL_PORT" "$CADDY_NET_IP" "$SSH_PORT" > "$MINIRAIL_FIREWALL_ENV"
+    chmod 644 "$MINIRAIL_FIREWALL_ENV"
+    cat > "$MINIRAIL_FIREWALL_UNIT" <<EOF
+[Unit]
+Description=minirail host firewall rules
+After=docker.service
+PartOf=docker.service
 
-allow_port() {
-    local proto="$1"
-    local port="$2"
-    if iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
-        return 0
-    fi
-    iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
-}
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=${MINIRAIL_FIREWALL_ENV}
+ExecStart=${MINIRAIL_FIREWALL_BIN}
 
-# restrict_console_port makes the console port default-deny on the host:
-# every existing rule for it is removed, then only the Caddy container
-# address (fixed by platform.compose.yml) is accepted and the rest is
-# dropped, for IPv4 and IPv6. App containers share the minirail network
-# but not Caddy's address.
-restrict_console_port() {
-    case "$MINIRAIL_FIREWALL" in
-        iptables) ;;
-        ufw)
-            ufw allow from "$CADDY_NET_IP" to any port "$MINIRAIL_PORT" proto tcp
-            return 0
-            ;;
-        *)
-            echo "WARNING: MINIRAIL_FIREWALL=${MINIRAIL_FIREWALL}: console port ${MINIRAIL_PORT} is NOT restricted on the host."
-            echo "WARNING: app containers can reach it. Block it from the minirail network yourself."
-            return 0
-            ;;
-    esac
-    delete_console_port_rules iptables
-    iptables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
-    iptables -I INPUT 1 -s "$CADDY_NET_IP" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
-    iptables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
-    if command -v ip6tables >/dev/null 2>&1; then
-        delete_console_port_rules ip6tables
-        ip6tables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
-        ip6tables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
-    fi
-    save_firewall_rules
-}
-
-# block_tenant_metadata_access drops container traffic to the cloud metadata
-# address (instance credentials). DOCKER-USER is checked before Docker's own
-# forwarding rules and survives Docker restarts.
-block_tenant_metadata_access() {
-    if [[ "$MINIRAIL_FIREWALL" == "none" ]]; then
-        echo "WARNING: MINIRAIL_FIREWALL=none: containers can reach 169.254.169.254. Block it in your own firewall."
-        return 0
-    fi
-    if ! iptables -C DOCKER-USER -d 169.254.169.254 -j DROP 2>/dev/null; then
-        iptables -I DOCKER-USER 1 -d 169.254.169.254 -j DROP
-    fi
-    if [[ "$MINIRAIL_FIREWALL" == "iptables" ]]; then
-        save_firewall_rules
-    fi
-}
-
-# save_firewall_rules persists only plain INPUT and DOCKER-USER rules. A full
-# netfilter-persistent save would also freeze Docker's own NAT and forward
-# rules and fail2ban's chains, which are recreated at boot.
-save_firewall_rules() {
-    save_filter_rules iptables-save "$RULES_V4_FILE"
-    if command -v ip6tables-save >/dev/null 2>&1; then
-        save_filter_rules ip6tables-save "$RULES_V6_FILE"
-    fi
-}
-
-save_filter_rules() {
-    local save_command="$1"
-    local target_file="$2"
-    local live_rules
-    live_rules="$("$save_command" -t filter)"
-    {
-        echo '*filter'
-        grep -E '^:INPUT ' <<<"$live_rules" || echo ':INPUT ACCEPT [0:0]'
-        echo ':DOCKER-USER - [0:0]'
-        grep -E '^-A (INPUT|DOCKER-USER) .* -j (ACCEPT|DROP|REJECT)( |$)' <<<"$live_rules" || true
-        echo 'COMMIT'
-    } > "$target_file.tmp"
-    mv "$target_file.tmp" "$target_file"
-}
-
-delete_console_port_rules() {
-    local firewall_command="$1"
-    local rule
-    while read -r rule; do
-        if [[ "$rule" == "-A INPUT "*" --dport ${MINIRAIL_PORT} "* ]]; then
-            # shellcheck disable=SC2086
-            "$firewall_command" ${rule/-A/-D}
-        fi
-    done < <("$firewall_command" -S INPUT)
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$MINIRAIL_FIREWALL_UNIT"
+    systemctl daemon-reload
+    systemctl enable minirail-firewall
+    systemctl restart minirail-firewall
 }
 
 # Under socket activation (Ubuntu 24.04) sshd ignores its Port line, so the
@@ -374,6 +301,8 @@ apply_ufw_rules() {
     ufw allow "${SSH_PORT}/tcp"
     ufw allow 80/tcp
     ufw allow 443/tcp
+    ufw allow 443/udp
+    ufw allow from "$CADDY_NET_IP" to any port "$MINIRAIL_PORT" proto tcp
     ufw --force enable
 }
 
@@ -523,9 +452,11 @@ PY
 }
 
 install_platform_files() {
-    cp "$SCRIPT_DIR/platform.compose.yml" "$MINIRAIL_PLATFORM_DIR/platform.compose.yml"
-    cp "$SCRIPT_DIR/Caddyfile" "$MINIRAIL_PLATFORM_DIR/Caddyfile"
-    cp "$SCRIPT_DIR/Caddyfile.http" "$MINIRAIL_PLATFORM_DIR/Caddyfile.http"
+    local file
+    install -d -m 0755 "$MINIRAIL_PLATFORM_DIR"
+    for file in platform.compose.yml Caddyfile Caddyfile.http; do
+        install -m 0644 "$SCRIPT_DIR/$file" "$MINIRAIL_PLATFORM_DIR/$file"
+    done
     chown -R "$MINIRAIL_USER:$MINIRAIL_USER" "$MINIRAIL_PLATFORM_DIR"
 }
 

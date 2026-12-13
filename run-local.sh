@@ -131,6 +131,7 @@ export ADDR PG_ADMIN_URL CADDY_ADMIN_URL
 
 if [ ! -f .env.local ]; then
     echo "📝 Creating .env.local..."
+    (umask 077; : > .env.local)
     cat > .env.local <<EOF
 DOMAIN=localhost
 ADMIN_PASSWORD=$(openssl rand -hex 12)

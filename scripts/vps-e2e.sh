@@ -28,6 +28,10 @@ evidence="${VPS_E2E_EVIDENCE:-/opt/cursor/artifacts/vps-e2e.txt}"
 
 say() { printf '%s\n' "$*"; }
 
+admin_curl() {
+    printf 'user = "%s:%s"\n' "$admin_user" "$admin_pass" | curl --config - "$@"
+}
+
 port_is_busy() {
     python3 "$root/scripts/port_is_busy.py" "$1"
 }
@@ -177,10 +181,10 @@ set +a
 echo $! > "$work/minirail.pid"
 
 wait_until "minirail health" 20 \
-    curl -sf -u "${admin_user}:${admin_pass}" "http://127.0.0.1:${minirail_port}/healthz" -o /dev/null
+    admin_curl -sf "http://127.0.0.1:${minirail_port}/healthz" -o /dev/null
 
 say "Creating and deploying ${app_name} from ${app_branch}"
-curl -sf -u "${admin_user}:${admin_pass}" \
+admin_curl -sf \
     -d "name=${app_name}" \
     -d "repo=${app_repo}" \
     -d "branch=${app_branch}" \
@@ -189,7 +193,7 @@ curl -sf -u "${admin_user}:${admin_pass}" \
     -d "port=8080" \
     -o /dev/null \
     "http://127.0.0.1:${minirail_port}/apps/new"
-curl -sf -o /dev/null -w '%{http_code}\n' -u "${admin_user}:${admin_pass}" \
+admin_curl -sf -o /dev/null -w '%{http_code}\n' \
     -X POST "http://127.0.0.1:${minirail_port}/apps/${app_name}/deploy" \
     | grep -qx 303
 
@@ -200,7 +204,7 @@ wait_until "app route" 150 route_ok
 say "OK: route returned Hello from minirail"
 
 say "Attaching Postgres"
-attach_code="$(curl -s -o /dev/null -w '%{http_code}' -u "${admin_user}:${admin_pass}" \
+attach_code="$(admin_curl -s -o /dev/null -w '%{http_code}' \
     -X POST "http://127.0.0.1:${minirail_port}/apps/${app_name}/attach/postgres")"
 if [[ "$attach_code" != "303" ]]; then
     say "FAIL: attach postgres returned HTTP ${attach_code}"

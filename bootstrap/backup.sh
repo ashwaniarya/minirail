@@ -22,6 +22,7 @@ main() {
 
     umask 077
     mkdir -p "$BACKUP_DIR"
+    rm -rf "$(dirname "$BACKUP_DIR")"/.backup-staging.*
     STAGING_DIR="$(mktemp -d "$(dirname "$BACKUP_DIR")/.backup-staging.XXXXXX")"
     trap 'rm -rf "$STAGING_DIR"' EXIT
     

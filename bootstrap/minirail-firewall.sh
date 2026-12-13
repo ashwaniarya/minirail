@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Re-applies minirail's host firewall rules. Installed as
+# /usr/local/sbin/minirail-firewall and run by minirail-firewall.service at
+# boot, after every docker restart, and once by vps-setup.sh. It only adds
+# minirail's own rules and never rewrites the distro's rules files.
+# Settings come from /etc/minirail/firewall.env.
+
+set -euo pipefail
+
+MINIRAIL_FIREWALL="${MINIRAIL_FIREWALL:-iptables}"
+MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+CADDY_NET_IP="${CADDY_NET_IP:-172.30.254.2}"
+SSH_PORT="${SSH_PORT:-22}"
+
+main() {
+    case "$MINIRAIL_FIREWALL" in
+        iptables)
+            apply_iptables_rules
+            restrict_console_port
+            block_tenant_metadata_access
+            ;;
+        ufw)
+            block_tenant_metadata_access
+            ;;
+        *)
+            echo "WARNING: MINIRAIL_FIREWALL=${MINIRAIL_FIREWALL}: console port ${MINIRAIL_PORT} is NOT restricted on the host."
+            echo "WARNING: app containers can reach it and 169.254.169.254. Block both in your own firewall."
+            ;;
+    esac
+}
+
+# apply_iptables_rules inserts ACCEPTs at the top of INPUT so they win
+# against a later REJECT. Re-running does not duplicate rules.
+apply_iptables_rules() {
+    allow_port tcp "$SSH_PORT"
+    allow_port tcp 80
+    allow_port tcp 443
+    allow_port udp 443
+}
+
+allow_port() {
+    local proto="$1"
+    local port="$2"
+    if iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+        return 0
+    fi
+    iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
+}
+
+# restrict_console_port makes the console port default-deny on the host:
+# every existing rule for it is removed, then only loopback and the Caddy
+# container address (fixed by platform.compose.yml) are accepted and the rest
+# is dropped, for IPv4 and IPv6. App containers share the minirail network
+# but not Caddy's address.
+restrict_console_port() {
+    delete_console_port_rules iptables
+    iptables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
+    iptables -I INPUT 1 -s "$CADDY_NET_IP" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+    iptables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+    if command -v ip6tables >/dev/null 2>&1; then
+        delete_console_port_rules ip6tables
+        ip6tables -I INPUT 1 -p tcp --dport "$MINIRAIL_PORT" -j DROP
+        ip6tables -I INPUT 1 -i lo -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+    fi
+}
+
+delete_console_port_rules() {
+    local firewall_command="$1"
+    local rule
+    while read -r rule; do
+        if [[ "$rule" == "-A INPUT "*" --dport ${MINIRAIL_PORT} "* ]]; then
+            # shellcheck disable=SC2086
+            "$firewall_command" ${rule/-A/-D}
+        fi
+    done < <("$firewall_command" -S INPUT)
+}
+
+# block_tenant_metadata_access drops container traffic to the link-local range
+# (cloud metadata serves instance credentials). DOCKER-USER is checked before
+# Docker's own forwarding rules and survives Docker restarts.
+block_tenant_metadata_access() {
+    if ! iptables -C DOCKER-USER -d 169.254.0.0/16 -j DROP 2>/dev/null; then
+        iptables -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP
+    fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

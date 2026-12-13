@@ -7,7 +7,7 @@ set -eu
 app_url="${CONSOLE_URL%%://*}://hello.$APPS_DOMAIN"
 
 console() {
-	curl -fsS -u "admin:$ADMIN_PASSWORD" -o /dev/null "$@"
+	printf 'user = "admin:%s"\n' "$ADMIN_PASSWORD" | curl -fsS --config - -o /dev/null "$@"
 }
 
 wait_for() {
