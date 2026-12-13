@@ -30,6 +30,11 @@ func TestContainerRunArgsHardening(t *testing.T) {
 	for _, want := range []string{
 		"--cap-drop=ALL",
 		"--cap-add=NET_BIND_SERVICE",
+		"--cap-add=CHOWN",
+		"--cap-add=SETUID",
+		"--cap-add=SETGID",
+		"--cap-add=DAC_OVERRIDE",
+		"--cap-add=FOWNER",
 		"--security-opt no-new-privileges",
 		"--pids-limit 512",
 		"--log-opt max-size=10m",
@@ -275,5 +280,22 @@ func TestRemoveContainerIdempotent(t *testing.T) {
 	// This may or may not error depending on docker version, both are acceptable
 	if err != nil {
 		t.Logf("RemoveContainer for non-existent container: %v (acceptable)", err)
+	}
+}
+
+func TestMultilineEnvCannotSteerDockerClient(t *testing.T) {
+	for _, key := range []string{"DOCKER_HOST", "DOCKER_CONFIG", "PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "TMPDIR"} {
+		if !reservedClientEnvKey(key) {
+			t.Errorf("%s must be reserved", key)
+		}
+	}
+	for _, key := range []string{"PEM", "PRIVATE_KEY", "API_KEY"} {
+		if reservedClientEnvKey(key) {
+			t.Errorf("%s must not be reserved", key)
+		}
+	}
+	if _, err := (&CLI{}).CreateContainer(context.Background(), apps.App{Name: "x", Type: apps.Web}, "img", "sha",
+		map[string]string{"DOCKER_HOST": "tcp://evil:1\nx"}); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("CreateContainer err = %v, want reserved-name refusal", err)
 	}
 }

@@ -177,9 +177,30 @@ func writeEnvFile(env map[string]string) (string, error) {
 	return file.Name(), nil
 }
 
+// reservedClientEnvKey reports names that would steer the docker client itself
+// when exported into its environment for a multi-line value.
+func reservedClientEnvKey(key string) bool {
+	switch key {
+	case "PATH", "HOME", "USER", "SHELL", "TMPDIR", "XDG_CONFIG_HOME", "SSH_AUTH_SOCK", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy":
+		return true
+	}
+	for _, prefix := range []string{"DOCKER_", "LD_", "DYLD_", "BUILDKIT_", "COMPOSE_", "CONTAINER_"} {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // CreateContainer creates and starts a container for the app.
 func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deployedSHA string, env map[string]string) (string, error) {
 	containerName := containerName(app.Name, app.Type)
+
+	for key, value := range env {
+		if strings.Contains(value, "\n") && reservedClientEnvKey(key) {
+			return "", fmt.Errorf("env key %s is reserved and cannot hold a multi-line value", key)
+		}
+	}
 
 	// Remove existing container if present
 	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerName)
@@ -376,7 +397,13 @@ func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env m
 		"--memory", defaultMemory,
 		"--cpus", cpu,
 		"--cap-drop=ALL",
+		// Common images chown data dirs and drop to an unprivileged user at start.
 		"--cap-add=NET_BIND_SERVICE",
+		"--cap-add=CHOWN",
+		"--cap-add=SETUID",
+		"--cap-add=SETGID",
+		"--cap-add=DAC_OVERRIDE",
+		"--cap-add=FOWNER",
 		"--security-opt", "no-new-privileges",
 		"--pids-limit", pidsLimit,
 		"--log-opt", "max-size=10m",
