@@ -10,8 +10,7 @@ Group=minirail
 SupplementaryGroups=docker
 WorkingDirectory=/opt/minirail
 EnvironmentFile=/opt/minirail/.env
-# Docker CLI writes its config here. ProtectHome used to hide the real
-# home directory and the CLI then failed to start.
+# Docker CLI writes its config here. ProtectHome=true hid the real home and the CLI then failed to start, so keep it read-only.
 Environment=DOCKER_CONFIG=/var/lib/minirail/docker
 ExecStart=/opt/minirail/bin/minirail
 Restart=always
@@ -20,7 +19,19 @@ RestartSec=5s
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=false
+ProtectHome=read-only
+PrivateDevices=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 ReadWritePaths=/opt/minirail /var/lib/minirail
 
 LimitNOFILE=65536

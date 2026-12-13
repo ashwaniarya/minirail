@@ -12,6 +12,13 @@
 # Oracle Ubuntu images should keep that default. ufw can stop those VMs
 # from booting. MINIRAIL_FIREWALL=ufw is the explicit alternative.
 # MINIRAIL_FIREWALL=none leaves the host firewall alone (cloud firewall).
+#
+# GO_SHA256 is required: the sha256 of go${GO_VERSION}.linux-<arch>.tar.gz
+# from https://go.dev/dl/ for this machine's architecture. The script fails
+# before installing Go when it is missing or does not match.
+# SSH hardening (no root login, no passwords) only runs when the sudo
+# invoking user has an authorized_keys file, so it cannot lock you out.
+# BACKUP_SYNC_COMMAND (optional, in /opt/minirail/.env) copies backups off-box.
 
 set -euo pipefail
 
@@ -41,6 +48,9 @@ main() {
     install_docker
     ensure_user
     setup_firewall
+    harden_ssh
+    configure_fail2ban
+    enable_unattended_upgrades
     install_go
     prepare_dirs
     ensure_hosts_alias /etc/hosts postgres
@@ -49,7 +59,9 @@ main() {
     install_platform_files
     install_binary
     compose_up
+    restrict_console_port
     install_systemd
+    install_backup_timer
     echo "Bootstrap finished."
     echo "Secrets are only in ${MINIRAIL_ENV_FILE} and ${MINIRAIL_PASSWORD_FILE}."
     echo "Dashboard: https://console.${DOMAIN}"
@@ -106,7 +118,7 @@ update_system() {
     fi
     apt-get update
     apt-get upgrade -y
-    apt-get install -y ca-certificates curl gnupg git jq openssl python3 fail2ban
+    apt-get install -y ca-certificates curl gnupg git jq openssl python3 fail2ban unattended-upgrades
 }
 
 # install_docker runs before ensure_user. useradd -G docker fails when the
@@ -168,7 +180,6 @@ apply_iptables_rules() {
     allow_port tcp 80
     allow_port tcp 443
     allow_port udp 443
-    allow_docker_to_port "$MINIRAIL_PORT"
 }
 
 allow_port() {
@@ -180,12 +191,67 @@ allow_port() {
     iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
 }
 
-allow_docker_to_port() {
-    local port="$1"
-    if iptables -C INPUT -s 172.16.0.0/12 -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
+# restrict_console_port lets only the Caddy container reach the console
+# port on the host. App containers share the minirail network but not
+# this address. Caddy's address changes if the container is recreated, so
+# re-run this script after recreating it. It also drops the old rule that
+# allowed all of 172.16.0.0/12.
+restrict_console_port() {
+    [[ "$MINIRAIL_FIREWALL" == "iptables" ]] || return 0
+    local caddy_ip
+    caddy_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "minirail").IPAddress}}' minirail-caddy)"
+    if [[ -z "$caddy_ip" ]]; then
+        echo "Could not read the Caddy container address on network minirail."
+        return 1
+    fi
+    while iptables -D INPUT -s 172.16.0.0/12 -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT 2>/dev/null; do :; done
+    if ! iptables -C INPUT -s "$caddy_ip" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT 2>/dev/null; then
+        iptables -I INPUT 1 -s "$caddy_ip" -p tcp --dport "$MINIRAIL_PORT" -j ACCEPT
+    fi
+    netfilter-persistent save
+}
+
+harden_ssh() {
+    local operator="${SUDO_USER:-}"
+    local keys_file
+    if [[ -z "$operator" || "$operator" == "root" ]]; then
+        echo "Skipping SSH hardening: run with sudo from a non-root user."
         return 0
     fi
-    iptables -I INPUT 1 -s 172.16.0.0/12 -p tcp --dport "$port" -j ACCEPT
+    keys_file="$(getent passwd "$operator" | cut -d: -f6)/.ssh/authorized_keys"
+    if [[ ! -s "$keys_file" ]]; then
+        echo "Skipping SSH hardening: ${keys_file} is missing or empty."
+        return 0
+    fi
+    printf 'PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
+        > /etc/ssh/sshd_config.d/00-minirail.conf
+    if sshd -t; then
+        systemctl reload ssh
+    else
+        rm -f /etc/ssh/sshd_config.d/00-minirail.conf
+        echo "sshd rejected the hardening drop-in; removed it."
+        return 1
+    fi
+}
+
+configure_fail2ban() {
+    cat > /etc/fail2ban/jail.local <<EOF
+[sshd]
+enabled = true
+port = ${SSH_PORT}
+backend = systemd
+maxretry = 5
+findtime = 10m
+bantime = 1h
+EOF
+    systemctl enable fail2ban
+    systemctl restart fail2ban
+}
+
+enable_unattended_upgrades() {
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
+        > /etc/apt/apt.conf.d/20auto-upgrades
+    systemctl enable --now unattended-upgrades
 }
 
 apply_ufw_rules() {
@@ -202,8 +268,17 @@ install_go() {
     if [[ -x /usr/local/go/bin/go ]] && /usr/local/go/bin/go version | grep -q "go${GO_VERSION} "; then
         return 0
     fi
+    if [[ -z "${GO_SHA256:-}" ]]; then
+        echo "Set GO_SHA256 to the sha256 of go${GO_VERSION}.linux-${GO_ARCH}.tar.gz (https://go.dev/dl/)."
+        exit 1
+    fi
     local tarball="/tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
     curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" -o "$tarball"
+    if ! echo "${GO_SHA256}  ${tarball}" | sha256sum -c - >/dev/null; then
+        rm -f "$tarball"
+        echo "Go tarball sha256 does not match GO_SHA256."
+        exit 1
+    fi
     rm -rf /usr/local/go
     tar -C /usr/local -xzf "$tarball"
     rm -f "$tarball"
@@ -335,6 +410,7 @@ install_binary() {
         CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -ldflags="-s -w" -o "$built" ./cmd/minirail
     )
     install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$built" /opt/minirail/bin/minirail
+    install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$SCRIPT_DIR/backup.sh" /opt/minirail/bin/backup.sh
     rm -f "$built"
 }
 
@@ -356,6 +432,36 @@ install_systemd() {
     systemctl daemon-reload
     systemctl enable minirail
     systemctl restart minirail
+}
+
+install_backup_timer() {
+    cat > /etc/systemd/system/minirail-backup.service <<EOF
+[Unit]
+Description=minirail backup
+After=docker.service
+
+[Service]
+Type=oneshot
+User=${MINIRAIL_USER}
+Group=${MINIRAIL_USER}
+SupplementaryGroups=docker
+EnvironmentFile=-${MINIRAIL_ENV_FILE}
+ExecStart=/opt/minirail/bin/backup.sh
+EOF
+    cat > /etc/systemd/system/minirail-backup.timer <<EOF
+[Unit]
+Description=Nightly minirail backup
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now minirail-backup.timer
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

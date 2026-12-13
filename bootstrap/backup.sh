@@ -1,26 +1,28 @@
 #!/usr/bin/env bash
 # Nightly backup script for minirail
-# Run as cron: 0 2 * * * /opt/minirail/bin/backup.sh
+# Run by minirail-backup.timer (installed by vps-setup.sh), as the minirail user.
+# Set BACKUP_SYNC_COMMAND in /opt/minirail/.env to copy backups off the box.
 
 set -euo pipefail
 
 BACKUP_DIR="${BACKUP_DIR:-/opt/minirail/backups}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
-REMOTE_BACKUP_ENABLED="${REMOTE_BACKUP_ENABLED:-false}"
-S3_BUCKET="${S3_BUCKET:-}"
+BACKUP_SYNC_COMMAND="${BACKUP_SYNC_COMMAND:-}"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 
 main() {
     echo "🔄 Starting backup: $TIMESTAMP"
     
+    umask 077
     mkdir -p "$BACKUP_DIR"
     
     backup_postgres
-    backup_volumes
+    backup_caddy_data
+    backup_env
     backup_app_data
     cleanup_old_backups
     
-    if [[ "$REMOTE_BACKUP_ENABLED" == "true" ]]; then
+    if [[ -n "$BACKUP_SYNC_COMMAND" ]]; then
         sync_to_remote
     fi
     
@@ -38,18 +40,28 @@ backup_postgres() {
     echo "   PostgreSQL backup: $size → $backup_file"
 }
 
-backup_volumes() {
-    echo "📦 Backing up Docker volumes..."
-    
-    local backup_file="$BACKUP_DIR/volumes-$TIMESTAMP.tar.gz"
-    
-    if [[ -d /var/lib/minirail/volumes ]]; then
-        tar czf "$backup_file" -C /var/lib/minirail volumes
-        local size=$(du -h "$backup_file" | cut -f1)
-        echo "   Volumes backup: $size → $backup_file"
-    else
-        echo "   No volumes to backup"
-    fi
+backup_caddy_data() {
+    echo "📦 Backing up Caddy data (certificates, ACME account)..."
+
+    local backup_file="caddy-data-$TIMESTAMP.tar.gz"
+    local caddy_image
+    caddy_image="$(docker inspect -f '{{.Config.Image}}' minirail-caddy)"
+
+    # Caddy's files are root-owned and private, so tar runs as root in the
+    # container and hands the archive back to the invoking user.
+    docker run --rm --volumes-from minirail-caddy:ro -v "$BACKUP_DIR:/backup" \
+        "$caddy_image" sh -c 'tar czf "/backup/$1" -C /data . && chown "$2" "/backup/$1"' \
+        _ "$backup_file" "$(id -u):$(id -g)"
+    echo "   Caddy data backup: $(du -h "$BACKUP_DIR/$backup_file" | cut -f1) → $BACKUP_DIR/$backup_file"
+}
+
+backup_env() {
+    echo "📦 Backing up .env and Postgres password..."
+
+    local backup_file="$BACKUP_DIR/env-$TIMESTAMP.tar.gz"
+
+    tar czf "$backup_file" -C /opt/minirail .env postgres-password.txt
+    echo "   Env backup: $(du -h "$backup_file" | cut -f1) → $backup_file"
 }
 
 backup_app_data() {
@@ -75,25 +87,11 @@ cleanup_old_backups() {
     echo "   Cleanup complete"
 }
 
+# BACKUP_SYNC_COMMAND is any shell command that copies "$BACKUP_DIR" off
+# this box (rclone, rsync, restic, ...). It sees BACKUP_DIR and TIMESTAMP.
 sync_to_remote() {
-    if [[ -z "$S3_BUCKET" ]]; then
-        echo "⚠️  S3_BUCKET not set, skipping remote sync"
-        return
-    fi
-    
-    echo "☁️  Syncing to S3: $S3_BUCKET..."
-    
-    if ! command -v aws &>/dev/null; then
-        echo "   ⚠️  AWS CLI not installed, skipping remote sync"
-        return
-    fi
-    
-    aws s3 sync "$BACKUP_DIR" "s3://$S3_BUCKET/minirail-backups/" \
-        --exclude "*" \
-        --include "postgres-$TIMESTAMP.sql.gz" \
-        --include "volumes-$TIMESTAMP.tar.gz" \
-        --include "app-data-$TIMESTAMP.tar.gz"
-    
+    echo "☁️  Running BACKUP_SYNC_COMMAND..."
+    BACKUP_DIR="$BACKUP_DIR" TIMESTAMP="$TIMESTAMP" bash -c "$BACKUP_SYNC_COMMAND"
     echo "   Remote sync complete"
 }
 

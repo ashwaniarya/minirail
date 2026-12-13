@@ -6,12 +6,25 @@
 	admin {$CADDY_ADMIN_IP:172.30.255.2}:2019
 }
 
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+	}
+}
+
 console.{$DOMAIN} {
+	import security_headers
 	reverse_proxy host.docker.internal:{$MINIRAIL_PORT:8080}
 }
 
 # Catch-all for names with no app. Must stay so minirail can place app
 # routes in front of it.
 :443 {
+	import security_headers
 	respond "minirail: no app mapped to this domain" 404
 }
