@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -305,5 +306,45 @@ func TestStaleImageRefsKeepsCurrentAndPrevious(t *testing.T) {
 	stale := staleImageRefs(listing, "minirail/shop", "cccc", "bbbb")
 	if len(stale) != 1 || stale[0] != "minirail/shop:aaaa" {
 		t.Fatalf("stale = %v, want [minirail/shop:aaaa]", stale)
+	}
+}
+
+func recordDocker(t *testing.T, failCreate bool) *[]string {
+	t.Helper()
+	var calls []string
+	original := dockerExec
+	t.Cleanup(func() { dockerExec = original })
+	dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+		if args[0] == "create" && failCreate {
+			return []byte("no such image"), errors.New("exit 1")
+		}
+		if args[0] == "network" && args[1] == "inspect" {
+			return nil, nil
+		}
+		if args[0] == "create" || args[0] == "rm" || args[0] == "rename" || args[0] == "start" {
+			calls = append(calls, args[0])
+		}
+		return []byte("newid\n"), nil
+	}
+	return &calls
+}
+
+func TestCreateContainerKeepsOldUntilNewIsCreated(t *testing.T) {
+	app := apps.App{Name: "shop", Type: apps.Web, Port: 8080}
+
+	calls := recordDocker(t, true)
+	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err == nil {
+		t.Fatal("want create failure")
+	}
+	if got := strings.Join(*calls, " "); got != "rm rm" {
+		t.Fatalf("failed create must clean the pending container and keep the live one, got %s", got)
+	}
+
+	calls = recordDocker(t, false)
+	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(*calls, " "); got != "rm create rm rename start" {
+		t.Fatalf("order = %s", got)
 	}
 }

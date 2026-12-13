@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"minirail/internal/apps"
@@ -62,8 +63,16 @@ func appNetwork(appName string) string {
 	return "minirail-net-" + appName
 }
 
+var dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	if extraEnv != nil {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	return cmd.CombinedOutput()
+}
+
 func runDocker(ctx context.Context, args ...string) (string, error) {
-	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	output, err := dockerExec(ctx, nil, args...)
 	if err != nil {
 		return "", fmt.Errorf("docker %s: %w: %s", strings.Join(args[:2], " "), err, output)
 	}
@@ -202,10 +211,6 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 		}
 	}
 
-	// Remove existing container if present
-	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerName)
-	cmd.Run() // Ignore error if container doesn't exist
-
 	if err := ensureNetwork(ctx, appNetwork(app.Name)); err != nil {
 		return "", err
 	}
@@ -219,22 +224,34 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 	}
 	defer os.Remove(envFile)
 
+	// Create under a temporary name first: it validates image, env and flags
+	// while the live container keeps serving.
+	pendingName := containerName + "-pending"
 	args := c.containerRunArgs(app, imageRef, deployedSHA, env, envFile)
+	args = append([]string{"create"}, args[2:]...)
+	args[slices.Index(args, "--name")+1] = pendingName
 
-	cmd = exec.CommandContext(ctx, "docker", args...)
-	// docker run reads `-e KEY` values from its own environment.
-	cmd.Env = os.Environ()
+	var multilineEnv []string
 	for key, value := range env {
 		if strings.Contains(value, "\n") {
-			cmd.Env = append(cmd.Env, key+"="+value)
+			multilineEnv = append(multilineEnv, key+"="+value)
 		}
 	}
-	output, err := cmd.CombinedOutput()
+	runDocker(ctx, "rm", "-f", pendingName) // leftover from an interrupted deploy
+	output, err := dockerExec(ctx, multilineEnv, args...)
 	if err != nil {
-		return "", fmt.Errorf("docker run: %w: %s", err, output)
+		runDocker(ctx, "rm", "-f", pendingName)
+		return "", fmt.Errorf("docker create: %w: %s", err, output)
 	}
-
 	containerID := strings.TrimSpace(string(output))
+
+	runDocker(ctx, "rm", "-f", containerName) // absent on first deploy
+	if _, err := runDocker(ctx, "rename", pendingName, containerName); err != nil {
+		return "", err
+	}
+	if _, err := runDocker(ctx, "start", containerName); err != nil {
+		return "", err
+	}
 	return containerID, nil
 }
 

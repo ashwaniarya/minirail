@@ -19,7 +19,7 @@ const (
 	AppNetworkPort = "5432"
 )
 
-const appConnectionLimit = 20
+const appConnectionLimit = 10
 
 type Provisioner struct {
 	AdminURL string
