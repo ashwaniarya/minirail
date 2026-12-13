@@ -133,7 +133,7 @@ if [ ! -f .env.local ]; then
     echo "📝 Creating .env.local..."
     cat > .env.local <<EOF
 DOMAIN=localhost
-ADMIN_PASSWORD=admin
+ADMIN_PASSWORD=$(openssl rand -hex 12)
 WEBHOOK_SECRET=local-webhook-secret
 GITHUB_TOKEN=
 REGISTRY=localhost:5000

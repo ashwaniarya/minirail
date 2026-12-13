@@ -121,6 +121,48 @@ if [[ "$after" -le "$before" ]]; then
     fail "second apply did not check existing rules"
 fi
 
+# Console port: old rules deleted, Caddy accepted, rest dropped, v4 and v6.
+for tool in iptables ip6tables; do
+    cat > "$bin/$tool" <<STUB
+#!/bin/sh
+echo "$tool \$*" >> "$log"
+if [ "\$1" = "-S" ]; then
+    echo "-A INPUT -s 172.16.0.0/12 -p tcp -m tcp --dport 8080 -j ACCEPT"
+    echo "-A INPUT -p tcp -m tcp --dport 443 -j ACCEPT"
+fi
+exit 0
+STUB
+    chmod +x "$bin/$tool"
+done
+printf '#!/bin/sh\nexit 0\n' > "$bin/netfilter-persistent"
+chmod +x "$bin/netfilter-persistent"
+mark="$(wc -l < "$log")"
+PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT=8080 restrict_console_port
+console_calls="$(tail -n +"$((mark + 1))" "$log")"
+for expected in \
+    'iptables -D INPUT -s 172.16.0.0/12 -p tcp -m tcp --dport 8080 -j ACCEPT' \
+    'iptables -I INPUT 1 -p tcp --dport 8080 -j DROP' \
+    "iptables -I INPUT 1 -s $CADDY_NET_IP -p tcp --dport 8080 -j ACCEPT" \
+    'ip6tables -I INPUT 1 -p tcp --dport 8080 -j DROP'; do
+    grep -qxF "$expected" <<<"$console_calls" || fail "console port rules missing: $expected"
+done
+if grep -q -- '-D INPUT.*dport 443' <<<"$console_calls"; then
+    fail "restrict_console_port touched another port"
+fi
+drop_line="$(grep -nxF 'iptables -I INPUT 1 -p tcp --dport 8080 -j DROP' <<<"$console_calls" | cut -d: -f1)"
+accept_line="$(grep -n -- "-s $CADDY_NET_IP" <<<"$console_calls" | cut -d: -f1)"
+if [[ "$drop_line" -ge "$accept_line" ]]; then
+    fail "Caddy ACCEPT must be inserted after DROP so it sits above it"
+fi
+
+if (DOMAIN="apps.example.com; rm -rf /" ACME_EMAIL=a@example.com; validate_inputs) >/dev/null 2>&1; then
+    fail "validate_inputs accepted a bad DOMAIN"
+fi
+if (DOMAIN=apps.example.com ACME_EMAIL=$'a@example.com\nX=1'; validate_inputs) >/dev/null 2>&1; then
+    fail "validate_inputs accepted a bad ACME_EMAIL"
+fi
+(DOMAIN=apps.example.com ACME_EMAIL=owner@example.com; validate_inputs) || fail "validate_inputs rejected valid input"
+
 mark="$(wc -l < "$log")"
 PATH="$bin:$PATH" MINIRAIL_FIREWALL=none setup_firewall
 if tail -n +"$((mark + 1))" "$log" | grep -q iptables; then

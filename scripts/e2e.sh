@@ -35,7 +35,7 @@ fi
 CADDY_URL="http://localhost:${CADDY_HTTP_PORT}"
 CADDY_ADMIN_URL="http://localhost:${CADDY_ADMIN_PORT}"
 ADMIN_USER="${ADMIN_USER:-admin}"
-ADMIN_PASS="${ADMIN_PASS:-${ADMIN_PASSWORD:-admin}}"
+ADMIN_PASS="${ADMIN_PASS:-${ADMIN_PASSWORD:?set ADMIN_PASSWORD or ADMIN_PASS}}"
 APP_NAME="${APP_NAME:-e2e-test}"
 APP_REPO="${APP_REPO:-https://github.com/ashwaniarya/minirail}"
 # Default to PR branch which has examples/hello-node
