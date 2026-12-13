@@ -33,9 +33,11 @@ func TestAddRoute(t *testing.T) {
 			w.Write([]byte("[]"))
 			return
 		}
-		if r.Method == "POST" && r.URL.Path == "/config/apps/http/servers/srv0/routes/-" {
+		if r.Method == "PATCH" && r.URL.Path == "/config/apps/http/servers/srv0/routes" {
 			routeAdded = true
-			json.NewDecoder(r.Body).Decode(&capturedRoute)
+			var written []map[string]interface{}
+			json.NewDecoder(r.Body).Decode(&written)
+			capturedRoute = written[0]
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -102,7 +104,7 @@ func TestAddRouteNonWebApp(t *testing.T) {
 
 func TestRemoveRoute(t *testing.T) {
 	callCount := 0
-	routeIndex := -1
+	var remaining []map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callCount++
@@ -124,8 +126,8 @@ func TestRemoveRoute(t *testing.T) {
 				},
 			}
 			json.NewEncoder(w).Encode(routes)
-		} else if r.Method == "DELETE" && r.URL.Path == "/config/apps/http/servers/srv0/routes/1" {
-			routeIndex = 1
+		} else if r.Method == "PATCH" && r.URL.Path == "/config/apps/http/servers/srv0/routes" {
+			json.NewDecoder(r.Body).Decode(&remaining)
 			w.WriteHeader(http.StatusOK)
 		} else {
 			w.WriteHeader(http.StatusNotFound)
@@ -142,11 +144,11 @@ func TestRemoveRoute(t *testing.T) {
 	}
 
 	if callCount != 2 {
-		t.Errorf("Expected 2 HTTP calls (GET + DELETE), got %d", callCount)
+		t.Errorf("Expected 2 HTTP calls (GET + PATCH), got %d", callCount)
 	}
 
-	if routeIndex != 1 {
-		t.Errorf("Expected to delete route at index 1, got %d", routeIndex)
+	if len(remaining) != 1 || remaining[0]["@id"] != "minirail-otherapp" {
+		t.Errorf("Expected only minirail-otherapp to remain, got %v", remaining)
 	}
 }
 
@@ -172,7 +174,7 @@ func TestRemoveRouteNotFound(t *testing.T) {
 }
 
 func TestUpdateRoute(t *testing.T) {
-	postPath := ""
+	patchPath := ""
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
@@ -180,10 +182,8 @@ func TestUpdateRoute(t *testing.T) {
 				{"@id": "minirail-testapp"},
 			}
 			json.NewEncoder(w).Encode(routes)
-		} else if r.Method == "DELETE" {
-			w.WriteHeader(http.StatusOK)
-		} else if r.Method == "POST" {
-			postPath = r.URL.Path
+		} else if r.Method == "PATCH" {
+			patchPath = r.URL.Path
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -202,8 +202,8 @@ func TestUpdateRoute(t *testing.T) {
 		t.Fatalf("UpdateRoute: %v", err)
 	}
 
-	if postPath != "/config/apps/http/servers/srv0/routes/-" {
-		t.Errorf("route posted to %q, want the routes collection", postPath)
+	if patchPath != "/config/apps/http/servers/srv0/routes" {
+		t.Errorf("route patched at %q, want the routes collection", patchPath)
 	}
 }
 

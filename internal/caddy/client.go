@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"minirail/internal/apps"
@@ -22,6 +23,8 @@ const (
 type Client struct {
 	BaseURL    string
 	HTTPClient *http.Client
+
+	routesMu sync.Mutex
 }
 
 // NewClient creates a Caddy admin API client.
@@ -74,6 +77,9 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 		},
 	}
 
+	c.routesMu.Lock()
+	defer c.routesMu.Unlock()
+
 	current, err := c.getRoutes(ctx)
 	if err != nil {
 		return err
@@ -84,11 +90,7 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 	// match the app host before an appended route. Rewrite the list so
 	// this app's route is directly in front of the first catch-all, and
 	// drop any previous copy so redeploy does not duplicate it.
-	ordered := orderedRoutes(current, route)
-	if err := c.writeRoutes(ctx, current, ordered); err != nil {
-		return err
-	}
-	return nil
+	return c.replaceRoutes(ctx, orderedRoutes(current, route))
 }
 
 func (c *Client) getRoutes(ctx context.Context) ([]map[string]interface{}, error) {
@@ -119,47 +121,26 @@ func (c *Client) getRoutes(ctx context.Context) ([]map[string]interface{}, error
 	return routes, nil
 }
 
-// writeRoutes replaces the live route list. Caddy's admin API appends on
-// POST, so the only reliable order is to delete every current route and
-// append the desired list from front to back.
-func (c *Client) writeRoutes(ctx context.Context, current, ordered []map[string]interface{}) error {
-	for index := len(current) - 1; index >= 0; index-- {
-		deleteURL := fmt.Sprintf("%s%s/%d", c.BaseURL, ConfigPath, index)
-		req, err := http.NewRequestWithContext(ctx, "DELETE", deleteURL, nil)
-		if err != nil {
-			return fmt.Errorf("create delete request: %w", err)
-		}
-		resp, err := c.HTTPClient.Do(req)
-		if err != nil {
-			return fmt.Errorf("delete route %d: %w", index, err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-			return fmt.Errorf("delete route %d: status %d: %s", index, resp.StatusCode, string(body))
-		}
+// replaceRoutes swaps the whole route list in one PATCH, so a failure leaves
+// the previous list serving instead of every app unrouted.
+func (c *Client) replaceRoutes(ctx context.Context, routes []map[string]interface{}) error {
+	data, err := json.Marshal(routes)
+	if err != nil {
+		return fmt.Errorf("marshal routes: %w", err)
 	}
-
-	for _, route := range ordered {
-		data, err := json.Marshal(route)
-		if err != nil {
-			return fmt.Errorf("marshal route: %w", err)
-		}
-		url := fmt.Sprintf("%s%s/-", c.BaseURL, ConfigPath)
-		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
-		if err != nil {
-			return fmt.Errorf("create request: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := c.HTTPClient.Do(req)
-		if err != nil {
-			return fmt.Errorf("add route: %w", err)
-		}
+	req, err := http.NewRequestWithContext(ctx, "PATCH", c.BaseURL+ConfigPath, bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("replace routes: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-			return fmt.Errorf("caddy error %d: %s", resp.StatusCode, string(body))
-		}
+		return fmt.Errorf("caddy error %d: %s", resp.StatusCode, string(body))
 	}
 	return nil
 }
@@ -246,75 +227,28 @@ func isCatchAllRoute(route map[string]interface{}) bool {
 func (c *Client) RemoveRoute(ctx context.Context, appName string) error {
 	routeID := fmt.Sprintf("minirail-%s", appName)
 
-	// First, get current routes to find the index
-	url := fmt.Sprintf("%s%s", c.BaseURL, ConfigPath)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	c.routesMu.Lock()
+	defer c.routesMu.Unlock()
+
+	current, err := c.getRoutes(ctx)
 	if err != nil {
-		return fmt.Errorf("create get request: %w", err)
+		return err
 	}
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("get routes: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("get routes: status %d", resp.StatusCode)
-	}
-
-	var routes []map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&routes); err != nil {
-		return fmt.Errorf("decode routes: %w", err)
-	}
-
-	// Find the route index
-	routeIndex := -1
-	for i, route := range routes {
-		if id, ok := route["@id"].(string); ok && id == routeID {
-			routeIndex = i
-			break
+	kept := make([]map[string]interface{}, 0, len(current))
+	for _, route := range current {
+		if id, _ := route["@id"].(string); id != routeID {
+			kept = append(kept, route)
 		}
 	}
-
-	if routeIndex == -1 {
-		// Route not found, consider it already removed
+	if len(kept) == len(current) {
 		return nil
 	}
-
-	// Delete the route by index
-	deleteURL := fmt.Sprintf("%s%s/%d", c.BaseURL, ConfigPath, routeIndex)
-	req, err = http.NewRequestWithContext(ctx, "DELETE", deleteURL, nil)
-	if err != nil {
-		return fmt.Errorf("create delete request: %w", err)
-	}
-
-	resp, err = c.HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("delete route: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("delete route error %d: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
+	return c.replaceRoutes(ctx, kept)
 }
 
 // UpdateRoute updates an existing route's upstream target.
 func (c *Client) UpdateRoute(ctx context.Context, app apps.App, domain string, containerIP string, port int) error {
-	// Remove old route and add new one
-	if err := c.RemoveRoute(ctx, app.Name); err != nil {
-		return fmt.Errorf("remove old route: %w", err)
-	}
-
-	if err := c.AddRoute(ctx, app, domain, containerIP, port); err != nil {
-		return fmt.Errorf("add new route: %w", err)
-	}
-
-	return nil
+	return c.AddRoute(ctx, app, domain, containerIP, port)
 }
 
 // ListRoutes lists all minirail routes.
