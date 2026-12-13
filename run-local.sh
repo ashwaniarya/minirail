@@ -117,7 +117,10 @@ POSTGRES_PORT="${POSTGRES_PORT:-$default_postgres_port}"
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-$default_caddy_http_port}"
 CADDY_ADMIN_PORT="${CADDY_ADMIN_PORT:-$default_caddy_admin_port}"
 ADDR=":${MINIRAIL_PORT}"
-PG_ADMIN_URL="${PG_ADMIN_URL:-postgresql://postgres:minirail_dev_password@localhost:${POSTGRES_PORT}/postgres}"
+if [ -z "${POSTGRES_PASSWORD:-}" ]; then
+    POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+fi
+PG_ADMIN_URL="${PG_ADMIN_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@localhost:${POSTGRES_PORT}/postgres}"
 # Keep the database URL on the same host port as POSTGRES_PORT.
 case "$PG_ADMIN_URL" in
     *"@localhost:"*)
@@ -126,7 +129,7 @@ case "$PG_ADMIN_URL" in
 esac
 CADDY_ADMIN_URL="http://localhost:${CADDY_ADMIN_PORT}"
 
-export MINIRAIL_PORT POSTGRES_PORT CADDY_HTTP_PORT CADDY_ADMIN_PORT
+export POSTGRES_PASSWORD MINIRAIL_PORT POSTGRES_PORT CADDY_HTTP_PORT CADDY_ADMIN_PORT
 export ADDR PG_ADMIN_URL CADDY_ADMIN_URL
 
 if [ ! -f .env.local ]; then
@@ -148,10 +151,12 @@ upsert_env .env.local \
     "MINIRAIL_PORT=${MINIRAIL_PORT}" \
     "ADDR=${ADDR}" \
     "POSTGRES_PORT=${POSTGRES_PORT}" \
+    "POSTGRES_PASSWORD=${POSTGRES_PASSWORD}" \
     "PG_ADMIN_URL=${PG_ADMIN_URL}" \
     "CADDY_HTTP_PORT=${CADDY_HTTP_PORT}" \
     "CADDY_ADMIN_PORT=${CADDY_ADMIN_PORT}" \
     "CADDY_ADMIN_URL=${CADDY_ADMIN_URL}"
+chmod 600 .env.local
 
 echo "🔌 Checking host ports..."
 require_free_port "$MINIRAIL_PORT" MINIRAIL_PORT
@@ -189,7 +194,7 @@ echo ""
 echo "📍 Access points:"
 echo "   Dashboard: http://console.localhost"
 echo "   Username: admin"
-echo "   Password: admin (local dev only)"
+echo "   Password: ADMIN_PASSWORD in .env.local"
 echo ""
 echo "   Apps will be at: http://<app-name>.localhost"
 echo ""

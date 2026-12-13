@@ -101,6 +101,8 @@ Old K8s code remains in the repo for reference but is not built:
 ### 1. Export app data from K8s cluster
 
 ```bash
+umask 077   # exports below hold secrets
+
 # List all apps
 kubectl get configmaps -n apps -l paas/app
 
@@ -110,40 +112,45 @@ kubectl get secret <app>-env -n apps -o json > app-env.json
 
 # Export database credentials
 kubectl get secret <app>-db -n apps -o json > app-db.json
+
+# After step 5: shred -u app-config.json app-env.json app-db.json minirail-dbs.sql.gz
 ```
 
 ### 2. Dump PostgreSQL data
 
 ```bash
+umask 077
+
 # Get DO Managed Postgres credentials
 terraform output -raw pg_admin_uri
 
 # Dump all app databases
-pg_dumpall -h <host> -U doadmin | gzip > minirail-dbs.sql.gz
+pg_dumpall -h <host> -U doadmin | gzip > minirail-dbs.sql.gz   # current directory, not /tmp
 ```
 
 ### 3. Provision VPS
 
 ```bash
 # Bootstrap Ubuntu VPS
-ssh root@your-vps
+ssh your-user@your-vps   # non-root user with sudo
 git clone https://github.com/owner/minirail.git /opt/minirail-src
 cd /opt/minirail-src
 git log -1 --format='%H %an %s'   # check this is the commit you expect
-less bootstrap/vps-setup.sh       # read before running as root
-bash bootstrap/vps-setup.sh
+less bootstrap/vps-setup.sh       # read before running with sudo
+sudo ./bootstrap/vps-setup.sh <domain> <acme-email>
 ```
 
 ### 4. Restore PostgreSQL data
 
 ```bash
 # Copy dump to VPS
-scp minirail-dbs.sql.gz root@your-vps:/tmp/
+scp minirail-dbs.sql.gz your-user@your-vps:~/
 
 # Restore
-ssh root@your-vps
-gunzip < /tmp/minirail-dbs.sql.gz | docker exec -i minirail-postgres psql -U postgres
-rm /tmp/minirail-dbs.sql.gz
+ssh your-user@your-vps
+umask 077
+gunzip < ~/minirail-dbs.sql.gz | sudo docker exec -i minirail-postgres psql -U postgres
+shred -u ~/minirail-dbs.sql.gz || rm ~/minirail-dbs.sql.gz
 ```
 
 ### 5. Migrate app configs
@@ -167,7 +174,7 @@ printf 'user = "admin:%s"\n' "$ADMIN_PASSWORD" | \
 kubectl get secret <app>-env -n apps -o json | \
   jq -r '.data | to_entries[] | "\(.key)=\(.value | @base64d)"' | \
   curl --config <(printf 'user = "admin:%s"\n' "$ADMIN_PASSWORD") \
-    https://console.apps.example.com/apps/$APP_NAME/env -d @-
+    https://console.apps.example.com/apps/$APP_NAME/env --data-urlencode env@-
 ```
 
 ### 6. Update DNS
@@ -204,8 +211,7 @@ For each app, trigger a deploy in the dashboard. This will:
 
 Once verified:
 ```bash
-cd infra
-make down
+make down   # from the repo root
 ```
 
 ## Rollback Plan

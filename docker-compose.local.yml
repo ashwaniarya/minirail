@@ -6,7 +6,7 @@ services:
     container_name: minirail-postgres-local
     restart: unless-stopped
     environment:
-      POSTGRES_PASSWORD: minirail_dev_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./run-local.sh to generate .env.local}
       POSTGRES_DB: postgres
     volumes:
       - postgres-data:/var/lib/postgresql/data
@@ -25,7 +25,6 @@ services:
       - "127.0.0.1:${CADDY_ADMIN_PORT:-2019}:2019"
     environment:
       MINIRAIL_PORT: ${MINIRAIL_PORT:-8080}
-      CADDY_ADMIN_IP: 172.30.253.2
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -33,23 +32,12 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     networks:
-      minirail: {}
-      caddy-admin:
-        ipv4_address: 172.30.253.2
+      - minirail
 
 networks:
   minirail:
     name: minirail
     driver: bridge
-  # Caddy's admin API listens only on its caddy-admin address, and apps join
-  # only "minirail", so they cannot reach it. Not internal: Docker cannot
-  # publish ports from an internal network, and the host needs the admin port.
-  caddy-admin:
-    name: minirail-local-caddy-admin
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.30.253.0/29
 
 volumes:
   postgres-data:

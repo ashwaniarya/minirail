@@ -65,7 +65,7 @@ cd minirail
 
 # Open dashboard
 # http://console.localhost
-# Default credentials: admin / admin (local dev only)
+# Username: admin. The password is ADMIN_PASSWORD in .env.local (generated on first run)
 
 # Deploy sample app
 # In dashboard: click "New App"
@@ -234,7 +234,7 @@ The app connects on the Docker network. The hostname is `postgres` and the port 
 
 In your GitHub repo:
 1. Go to Settings > Webhooks > Add webhook
-2. **Payload URL**: `https://console.yourdomain.com/webhook`
+2. **Payload URL**: `https://console.yourdomain.com/webhook/github`
 3. **Content type**: `application/json`
 4. **Secret**: Get from `.env` file on VPS: `WEBHOOK_SECRET` value
 5. **Events**: Just the push event
@@ -304,7 +304,7 @@ go build -o minirail ./cmd/minirail
 # Run locally (requires Postgres and Caddy)
 export POSTGRES_URL="postgres://user:pass@localhost:5432/minirail"
 export CADDY_ADMIN_URL="http://localhost:2019"
-export ADMIN_PASSWORD="admin"
+export ADMIN_PASSWORD="<ADMIN_PASSWORD from .env.local>"
 export DATA_DIR="./data-dev"
 export BUILD_DIR="./builds-dev"
 ./minirail

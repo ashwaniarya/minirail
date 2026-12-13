@@ -8,3 +8,5 @@ builds-test/
 builds-local/
 node_modules/
 *.log
+infra/**/terraform.tfstate*
+infra/**/kubeconfig.yaml
