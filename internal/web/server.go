@@ -46,7 +46,6 @@ const (
 	maxTrackedClients       = 10000
 	maxKnownClients         = 64
 	maxGlobalLoginFailures  = 200
-	loginSaturationDelay    = time.Second
 	maxRememberedDeliveries = 1024
 	deployLockWait          = 10 * time.Minute
 )
@@ -90,7 +89,6 @@ type Server struct {
 	Provision   func(ctx context.Context, appName string) (string, error)
 
 	loginFailures     loginThrottle
-	saturationDelay   func(ctx context.Context) error
 	deliveries        deliveryLog
 	appLocks          keyedMutex
 	deployQueue       deployQueue
@@ -171,8 +169,6 @@ type loginThrottle struct {
 }
 
 func (t *loginThrottle) overCeiling() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	return time.Since(t.global.start) <= loginFailureWindow && t.global.count >= maxGlobalLoginFailures
 }
 
@@ -213,14 +209,14 @@ func (t *loginThrottle) reserve(client string) bool {
 	if tracked && window.count >= maxLoginFailures {
 		return false
 	}
-	untracked := false
-	if !tracked && len(t.clients) >= maxTrackedClients {
+	full := !tracked && len(t.clients) >= maxTrackedClients
+	if full || (window.knownSeq == 0 && t.overCeiling()) {
 		if time.Since(t.overflowAt) < time.Second {
 			return false
 		}
 		t.overflowAt = time.Now()
-		untracked = !t.evict()
 	}
+	untracked := full && !t.evict()
 	if !untracked {
 		if window.count == 0 {
 			window.start = time.Now()
@@ -235,7 +231,7 @@ func (t *loginThrottle) reserve(client string) bool {
 	return true
 }
 
-// Blocked and known entries are never evicted; with no room left, untracked clients share one attempt per second, which hard-bounds guessing.
+// Blocked and known entries are never evicted; with no room left or above the global ceiling, clients that are not known share one attempt per second, which hard-bounds guessing.
 func (t *loginThrottle) evict() bool {
 	var oldestClient string
 	var oldestStart time.Time
@@ -403,15 +399,6 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			http.Error(w, "too many failed logins, try again later", http.StatusTooManyRequests)
 			return
 		}
-		if s.loginFailures.overCeiling() {
-			wait := s.saturationDelay
-			if wait == nil {
-				wait = waitSaturationDelay
-			}
-			if wait(r.Context()) != nil {
-				return
-			}
-		}
 		user, password, hasCredentials := r.BasicAuth()
 		reserved := false
 		if hasCredentials {
@@ -435,17 +422,6 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func waitSaturationDelay(ctx context.Context) error {
-	timer := time.NewTimer(loginSaturationDelay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func newNonce() string {

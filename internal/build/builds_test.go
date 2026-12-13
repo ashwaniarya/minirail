@@ -1,10 +1,15 @@
 package build
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"minirail/internal/apps"
 )
 
 func TestTailBufferKeepsOnlyTheEnd(t *testing.T) {
@@ -51,4 +56,48 @@ func TestPruneBuildsKeepsNewestAndRunning(t *testing.T) {
 	if first := builder.ListBuilds("web")[0]; first.SHA != fmt.Sprintf("sha%02d", maxBuildsPerApp+4) {
 		t.Fatalf("not newest first: %s", first.SHA)
 	}
+}
+
+func TestBuildDirsArePrivate(t *testing.T) {
+	buildDir := filepath.Join(t.TempDir(), "builds")
+	if err := os.Mkdir(buildDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := NewBuilder("", "", "", "", buildDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPrivate := func(dir string) {
+		t.Helper()
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != 0700 {
+			t.Errorf("%s has mode %o, want 700", dir, mode)
+		}
+	}
+	assertPrivate(buildDir)
+
+	t.Setenv("MINIRAIL_CLONE_DELAY", "30s")
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		builder.executeBuild(ctx, apps.App{Name: "site"}, "abc123", &BuildRecord{})
+	}()
+	workDir := filepath.Join(buildDir, buildKey("site", "abc123"))
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(workDir); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("work dir never created")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	assertPrivate(workDir)
+	cancel()
+	<-finished
 }

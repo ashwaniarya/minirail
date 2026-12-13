@@ -59,8 +59,12 @@ type Builder struct {
 
 // NewBuilder creates a Docker-based builder.
 func NewBuilder(githubToken, registry, registryUser, registryPass, buildDir string) (*Builder, error) {
-	if err := os.MkdirAll(buildDir, 0755); err != nil {
+	if err := os.MkdirAll(buildDir, 0700); err != nil {
 		return nil, fmt.Errorf("create build dir: %w", err)
+	}
+	// MkdirAll leaves the mode of a directory created by an older release untouched.
+	if err := os.Chmod(buildDir, 0700); err != nil {
+		return nil, fmt.Errorf("restrict build dir: %w", err)
 	}
 
 	return &Builder{
@@ -206,7 +210,7 @@ func (b *Builder) executeBuild(ctx context.Context, app apps.App, sha string, re
 
 	// Create build workspace
 	workDir := filepath.Join(b.BuildDir, buildKey)
-	if err := os.MkdirAll(workDir, 0755); err != nil {
+	if err := os.MkdirAll(workDir, 0700); err != nil {
 		return b.markFailed(record, fmt.Errorf("create work dir: %w", err))
 	}
 	defer os.RemoveAll(workDir)

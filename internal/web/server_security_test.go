@@ -137,13 +137,14 @@ func TestWebhookFailedDeliveryCanBeRetriedAndNonHeadPushIsIgnored(t *testing.T) 
 }
 
 func TestBlockedClientIsRejectedEvenWithCorrectPassword(t *testing.T) {
-	server := &Server{Config: apps.Config{AdminPassword: "pw"}, saturationDelay: func(context.Context) error { return nil }}
+	server := &Server{Config: apps.Config{AdminPassword: "pw"}}
 	for range maxLoginFailures {
 		server.loginFailures.reserve("203.0.113.9")
 	}
 	for i := range maxGlobalLoginFailures {
 		server.loginFailures.reserve("client-" + strconv.Itoa(i))
 	}
+	server.loginFailures.overflowAt = time.Time{}
 	handler := server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	for address, want := range map[string]int{"203.0.113.9:1": http.StatusTooManyRequests, "198.51.100.1:1": http.StatusOK} {
 		req := httptest.NewRequest("GET", "/", nil)
@@ -157,28 +158,55 @@ func TestBlockedClientIsRejectedEvenWithCorrectPassword(t *testing.T) {
 	}
 }
 
-func TestSaturationDelayFiresOnlyOverCeiling(t *testing.T) {
-	delays := 0
-	server := &Server{Config: apps.Config{AdminPassword: "pw"}, saturationDelay: func(context.Context) error { delays++; return nil }}
+func TestOverCeilingUnknownClientsShareOneAttemptPerSecond(t *testing.T) {
+	server := &Server{Config: apps.Config{AdminPassword: "pw"}}
 	handler := server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
-	attempt := func(password string) {
+	attempt := func(address, password string) int {
 		req := httptest.NewRequest("GET", "/", nil)
-		req.RemoteAddr = "198.51.100.1:1"
+		req.RemoteAddr = address
 		req.SetBasicAuth("admin", password)
-		handler.ServeHTTP(httptest.NewRecorder(), req)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
 	}
-	attempt("pw")
-	attempt("wrong")
-	if delays != 0 {
-		t.Fatalf("delay fired %d times below the ceiling", delays)
+	if got := attempt("198.51.100.7:1", "pw"); got != http.StatusOK {
+		t.Fatalf("first login: got %d", got)
 	}
 	for i := range maxGlobalLoginFailures {
 		server.loginFailures.reserve("client-" + strconv.Itoa(i))
 	}
-	attempt("pw")
-	attempt("wrong")
-	if delays != 2 {
-		t.Errorf("delay fired %d times over the ceiling, want 2", delays)
+	server.loginFailures.overflowAt = time.Time{}
+
+	var compared, refused atomic.Int32
+	var group sync.WaitGroup
+	for i := range 50 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			switch attempt("[2001:db8:0:"+strconv.Itoa(i)+"::1]:1", "wrong") {
+			case http.StatusUnauthorized:
+				compared.Add(1)
+			case http.StatusTooManyRequests:
+				refused.Add(1)
+			}
+		}()
+	}
+	group.Wait()
+	if compared.Load() != 1 || refused.Load() != 49 {
+		t.Errorf("%d guesses reached the password check and %d were refused, want 1 and 49", compared.Load(), refused.Load())
+	}
+	if got := attempt("203.0.113.50:1", "pw"); got != http.StatusTooManyRequests {
+		t.Errorf("refused unknown client with correct password: got %d, want 429", got)
+	}
+	if got := attempt("198.51.100.7:1", "wrong"); got != http.StatusUnauthorized {
+		t.Errorf("known client wrong password: got %d, want 401", got)
+	}
+	if got := attempt("198.51.100.7:1", "pw"); got != http.StatusOK {
+		t.Errorf("known client correct password: got %d, want 200", got)
+	}
+	server.loginFailures.overflowAt = time.Now().Add(-2 * time.Second)
+	if got := attempt("203.0.113.50:1", "pw"); got != http.StatusOK {
+		t.Errorf("unknown client after a second: got %d, want 200", got)
 	}
 }
 
@@ -256,6 +284,7 @@ func TestLoginThrottleNeverEvictsBlockedClients(t *testing.T) {
 		throttle.reserve("attacker")
 	}
 	for i := range maxTrackedClients {
+		throttle.overflowAt = time.Time{}
 		throttle.reserve("client-" + strconv.Itoa(i))
 	}
 	if !throttle.blocked("attacker") {
@@ -322,10 +351,11 @@ func holdAppLockSoUnexpectedDeployCannotReachNilBuilder(t *testing.T, server *Se
 }
 
 func fillWithBlockedClients(throttle *loginThrottle) {
-	for i := range maxTrackedClients {
-		for range maxLoginFailures {
-			throttle.reserve("blocked-" + strconv.Itoa(i))
-		}
+	if throttle.clients == nil {
+		throttle.clients = map[string]failureWindow{}
+	}
+	for i := range maxTrackedClients - len(throttle.clients) {
+		throttle.clients["blocked-"+strconv.Itoa(i)] = failureWindow{count: maxLoginFailures, start: time.Now()}
 	}
 }
 
@@ -347,7 +377,7 @@ func TestLoginThrottleBlockedEntriesSurviveFullTableFlood(t *testing.T) {
 }
 
 func TestLoginThrottleKnownClientStillAuthenticatesWhenTableFull(t *testing.T) {
-	server := &Server{Config: apps.Config{AdminPassword: "pw"}, saturationDelay: func(context.Context) error { return nil }}
+	server := &Server{Config: apps.Config{AdminPassword: "pw"}}
 	handler := server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	attempt := func(password string) int {
 		req := httptest.NewRequest("GET", "/", nil)
