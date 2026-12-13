@@ -134,7 +134,7 @@ What that run does, in order:
 
 1. Installs Docker Engine
 2. Creates the `minirail` user in the `docker` group (the group exists only after Docker is installed)
-3. Opens 22, 80, and 443 with iptables and saves them with netfilter-persistent
+3. Opens 22, 80, and 443 with iptables. `minirail-firewall.service` re-applies the rules at boot and before each Docker start, after `netfilter-persistent.service` when that unit exists
 4. Installs Go and builds `/opt/minirail/bin/minirail`
 5. Starts Caddy and Postgres with `bootstrap/platform.compose.yml`
 6. Writes `/opt/minirail/.env` and installs the systemd unit
@@ -156,7 +156,7 @@ sudo grep '^ADMIN_PASSWORD=' /opt/minirail/.env
 | MINIRAIL_FIREWALL | What happens |
 |---|---|
 | `iptables` (default) | Host rules for 22, 80, 443. Use this on Oracle. |
-| `none` | Script does not touch the host firewall. Use the cloud firewall (a good fit for Hetzner). |
+| `none` | Script does not touch the host firewall. Use the cloud firewall (a good fit for Hetzner). The console then listens on its port (default 8080) over plain HTTP on all interfaces, so the cloud firewall must block that port and allow only 22, 80, and 443, or the admin password travels in clear. |
 | `ufw` | Runs ufw. Do not use this on Oracle Ubuntu images. |
 
 ```bash

@@ -243,6 +243,7 @@ install_firewall_service() {
 [Unit]
 Description=minirail host firewall rules
 Before=docker.service fail2ban.service
+After=netfilter-persistent.service
 PartOf=docker.service
 
 [Service]

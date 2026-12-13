@@ -48,6 +48,7 @@ fi
 unit_text="$(declare -f install_firewall_service)"
 grep -qF 'Before=docker.service fail2ban.service' <<<"$unit_text" || fail "firewall unit not ordered Before docker and fail2ban"
 if grep -qF 'After=docker.service' <<<"$unit_text"; then fail "firewall unit still After=docker.service"; fi
+grep -qF 'After=netfilter-persistent.service' <<<"$unit_text" || fail "firewall unit not ordered After netfilter-persistent"
 grep -qF 'PartOf=docker.service' <<<"$unit_text" || fail "firewall unit lost PartOf=docker.service"
 grep -qF 'Restart=on-failure' <<<"$unit_text" || fail "firewall unit has no Restart=on-failure"
 if grep -E '^\s*(ip6?tables) ' "$root/bootstrap/minirail-firewall.sh" | grep -vqE '(ip6?tables) -w '; then
@@ -311,7 +312,7 @@ mark="$(wc -l < "$log")"
 ) >/dev/null
 [[ -x "$fw_dir/minirail-firewall" ]] || fail "firewall script not installed executable"
 grep -qx 'MINIRAIL_PORT=8080' "$fw_dir/etc/firewall.env" || fail "firewall env missing MINIRAIL_PORT"
-for expected in 'Before=docker.service fail2ban.service' 'PartOf=docker.service' 'Type=oneshot' \
+for expected in 'Before=docker.service fail2ban.service' 'After=netfilter-persistent.service' 'PartOf=docker.service' 'Type=oneshot' \
     'RestartSec=5' "ExecStart=$fw_dir/minirail-firewall" 'WantedBy=multi-user.target'; do
     grep -qxF "$expected" "$fw_dir/minirail-firewall.service" || fail "firewall unit missing: $expected"
 done
