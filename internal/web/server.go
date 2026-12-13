@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,7 +45,9 @@ const (
 	loginFailureWindow      = 15 * time.Minute
 	maxTrackedClients       = 10000
 	maxGlobalLoginFailures  = 200
+	loginSaturationDelay    = time.Second
 	maxRememberedDeliveries = 1024
+	deployLockWait          = 10 * time.Minute
 )
 
 const dashboardCSPFormat = "default-src 'none'; script-src 'nonce-%s'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -85,30 +88,71 @@ type Server struct {
 	CaddyClient *caddy.Client
 	Provision   func(ctx context.Context, appName string) (string, error)
 
-	loginFailures loginThrottle
-	deliveries    deliveryLog
-	appLocks      keyedMutex
-	appsMu        sync.Mutex
+	loginFailures     loginThrottle
+	saturationDelay   func(ctx context.Context) error
+	deliveries        deliveryLog
+	appLocks          keyedMutex
+	deployQueue       deployQueue
+	ResolveBranchHead func(ctx context.Context, repo, branch string) (string, error)
+	appsMu            sync.Mutex
 }
 
 type keyedMutex struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]chan struct{}
 }
 
-func (k *keyedMutex) lock(key string) (unlock func()) {
+func (k *keyedMutex) lock(ctx context.Context, key string) (unlock func(), err error) {
 	k.mu.Lock()
 	if k.locks == nil {
-		k.locks = map[string]*sync.Mutex{}
+		k.locks = map[string]chan struct{}{}
 	}
-	lock := k.locks[key]
-	if lock == nil {
-		lock = &sync.Mutex{}
-		k.locks[key] = lock
+	slot := k.locks[key]
+	if slot == nil {
+		slot = make(chan struct{}, 1)
+		k.locks[key] = slot
 	}
 	k.mu.Unlock()
-	lock.Lock()
-	return lock.Unlock
+	select {
+	case slot <- struct{}{}:
+		if ctx.Err() != nil {
+			<-slot
+			return nil, ctx.Err()
+		}
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type pendingDeploy struct{ cancel context.CancelFunc }
+
+// deployQueue keeps one waiting deploy per app; a newer one cancels the older.
+type deployQueue struct {
+	mu      sync.Mutex
+	pending map[string]*pendingDeploy
+}
+
+func (q *deployQueue) enqueue(app string, cancel context.CancelFunc) *pendingDeploy {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.pending == nil {
+		q.pending = map[string]*pendingDeploy{}
+	}
+	if older := q.pending[app]; older != nil {
+		older.cancel()
+	}
+	entry := &pendingDeploy{cancel: cancel}
+	q.pending[app] = entry
+	return entry
+}
+
+func (q *deployQueue) dequeue(app string, entry *pendingDeploy) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.pending[app] == entry {
+		delete(q.pending, app)
+	}
 }
 
 type failureWindow struct {
@@ -122,12 +166,15 @@ type loginThrottle struct {
 	global  failureWindow
 }
 
+func (t *loginThrottle) overCeiling() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return time.Since(t.global.start) <= loginFailureWindow && t.global.count >= maxGlobalLoginFailures
+}
+
 func (t *loginThrottle) blocked(client string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if time.Since(t.global.start) <= loginFailureWindow && t.global.count >= maxGlobalLoginFailures {
-		return true
-	}
 	window, ok := t.clients[client]
 	if ok && time.Since(window.start) > loginFailureWindow {
 		delete(t.clients, client)
@@ -209,14 +256,14 @@ func (d *deliveryLog) remember(id string) {
 	d.order = append(d.order, id)
 }
 
-// X-Forwarded-For is honoured only from a loopback or private peer (the Caddy proxy), which appends the real client last.
-func clientIP(r *http.Request) string {
+// X-Forwarded-For is honoured only from a loopback or configured trusted proxy peer, which appends the real client last.
+func clientIP(r *http.Request, trustedProxies []net.IP) string {
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		peer = r.RemoteAddr
 	}
 	address := net.ParseIP(peer)
-	if address != nil && (address.IsLoopback() || address.IsPrivate()) {
+	if address != nil && (address.IsLoopback() || slices.ContainsFunc(trustedProxies, address.Equal)) {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
 			parts := strings.Split(forwarded, ",")
 			if client := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); client != nil {
@@ -282,14 +329,27 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		header.Set("Content-Security-Policy", fmt.Sprintf(dashboardCSPFormat, nonce))
 		r = r.WithContext(context.WithValue(r.Context(), nonceKey{}, nonce))
 
-		client := clientIP(r)
+		client := clientIP(r, s.Config.TrustedProxies)
 		if s.loginFailures.blocked(client) {
 			http.Error(w, "too many failed logins, try again later", http.StatusTooManyRequests)
 			return
 		}
+		if s.loginFailures.overCeiling() {
+			wait := s.saturationDelay
+			if wait == nil {
+				wait = waitSaturationDelay
+			}
+			if wait(r.Context()) != nil {
+				return
+			}
+		}
 		user, password, hasCredentials := r.BasicAuth()
 		got := sha256.Sum256([]byte(user + ":" + password))
 		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			if s.loginFailures.blocked(client) {
+				http.Error(w, "too many failed logins, try again later", http.StatusTooManyRequests)
+				return
+			}
 			if hasCredentials {
 				s.loginFailures.recordFailure(client)
 			}
@@ -304,6 +364,17 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func waitSaturationDelay(ctx context.Context) error {
+	timer := time.NewTimer(loginSaturationDelay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func newNonce() string {
@@ -587,7 +658,16 @@ func (s *Server) deployBackground(app apps.App) {
 }
 
 func (s *Server) deployBackgroundWithSHA(app apps.App, sha string, commitAt time.Time) {
-	defer s.appLocks.lock(app.Name)()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), deployLockWait)
+	entry := s.deployQueue.enqueue(app.Name, cancelWait)
+	unlock, err := s.appLocks.lock(waitCtx, app.Name)
+	s.deployQueue.dequeue(app.Name, entry)
+	cancelWait()
+	if err != nil {
+		log.Printf("Skipping deploy of %s@%s: superseded or timed out waiting for the app lock", app.Name, shortSHA(sha))
+		return
+	}
+	defer unlock()
 
 	// Use background context with generous timeout
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -668,10 +748,24 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 		}
 	}
 
-	// Update app with deployed SHA
-	app.DeployedSHA = sha
-	app.DeployedCommitAt = commitAt
-	return s.Store.SaveApp(app)
+	s.appsMu.Lock()
+	defer s.appsMu.Unlock()
+	current, err := s.Store.GetApp(app.Name)
+	if err != nil {
+		return fmt.Errorf("reload app: %w", err)
+	}
+	previousSHA := current.DeployedSHA
+	current.DeployedSHA = sha
+	if !commitAt.IsZero() {
+		current.DeployedCommitAt = commitAt
+	}
+	if err := s.Store.SaveApp(current); err != nil {
+		return err
+	}
+	if err := s.DockerCLI.PruneAppImages(ctx, current, imageRef, previousSHA); err != nil {
+		log.Printf("Warning: failed to prune old images for %s: %v", app.Name, err)
+	}
+	return nil
 }
 
 func isStalePush(app apps.App, commitAt time.Time) bool {
@@ -753,6 +847,15 @@ func (s *Server) restoreRoutesOnce(ctx context.Context) error {
 
 func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+
+	lockCtx, cancelLock := context.WithTimeout(r.Context(), time.Minute)
+	unlock, err := s.appLocks.lock(lockCtx, name)
+	cancelLock()
+	if err != nil {
+		http.Error(w, "app is busy deploying, try again shortly", http.StatusServiceUnavailable)
+		return
+	}
+	defer unlock()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -886,6 +989,7 @@ func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request, body []b
 
 	repo := apps.NormalizeRepo(event.Repository.HTMLURL)
 	matched := 0
+	headChecked := false
 
 	for _, app := range allApps {
 		if app.Repo != repo || app.Branch != branch {
@@ -895,6 +999,26 @@ func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request, body []b
 		if isStalePush(app, commitAt) {
 			log.Printf("webhook: ignoring stale push to %s@%s for %s", branch, event.After[:7], app.Name)
 			continue
+		}
+		if !headChecked {
+			resolve := s.ResolveBranchHead
+			if resolve == nil {
+				resolve = build.LsRemote(s.Config.GitHubToken)
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			head, err := resolve(ctx, app.Repo, branch)
+			cancel()
+			if err != nil {
+				log.Printf("webhook: cannot resolve %s head: %v", branch, err)
+				http.Error(w, "cannot verify branch head", http.StatusBadGateway)
+				return false
+			}
+			if head != event.After {
+				log.Printf("webhook: ignoring push to %s@%s: branch head is %s", branch, event.After[:7], shortSHA(head))
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+			headChecked = true
 		}
 		matched++
 

@@ -429,6 +429,9 @@ func TestRequireAdminThrottlesFailedLogins(t *testing.T) {
 			t.Fatalf("failure: got %d, want 401", code)
 		}
 	}
+	if code := attempt("wrong"); code != http.StatusTooManyRequests {
+		t.Errorf("blocked ip with wrong password: got %d, want 429", code)
+	}
 	if code := attempt("pw"); code != http.StatusTooManyRequests {
 		t.Errorf("blocked ip with right password: got %d, want 429", code)
 	}
