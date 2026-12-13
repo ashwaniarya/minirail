@@ -33,10 +33,16 @@ services:
       - caddy-config:/config
     networks:
       - minirail
+      - caddy-admin
 
 networks:
   minirail:
     name: minirail
+    driver: bridge
+  # Apps join only "minirail", so they cannot reach the Caddy admin API.
+  # Not internal: Docker cannot publish ports from an internal network.
+  caddy-admin:
+    name: minirail-local-caddy-admin
     driver: bridge
 
 volumes:

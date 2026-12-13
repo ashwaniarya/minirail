@@ -25,5 +25,9 @@ __pycache__/
 *.pyc
 .env
 .env.local
+.env.*
+!.env.example
+postgres-password*
+*.age
 data-local/
 builds-local/
