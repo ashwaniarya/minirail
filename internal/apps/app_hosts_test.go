@@ -55,3 +55,16 @@ func TestCheckHostsFreeReservesApexWwwConsoleCaseInsensitively(t *testing.T) {
 		t.Error("case-variant duplicate accepted")
 	}
 }
+
+func TestCheckHostsFreeRejectsCollisionsWithDefaultHostsInBothDirections(t *testing.T) {
+	shop := App{Name: "shop", Hosts: []string{"blog.example.com"}}
+	blog := App{Name: "blog"}
+	if err := blog.CheckHostsFree("example.com", []App{shop, blog}); err == nil {
+		t.Error("default host already claimed as another app's extra host was accepted")
+	}
+	other := App{Name: "blog"}
+	taker := App{Name: "shop", Hosts: []string{"blog.example.com"}}
+	if err := taker.CheckHostsFree("example.com", []App{other, taker}); err == nil {
+		t.Error("extra host equal to another app's default host was accepted")
+	}
+}

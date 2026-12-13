@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +20,8 @@ import (
 	"time"
 
 	"minirail/internal/apps"
+	"minirail/internal/caddy"
+	"minirail/internal/docker"
 	"minirail/internal/storage"
 )
 
@@ -49,6 +53,7 @@ func TestClientIPTrustsForwardedHeaderOnlyFromProxyPeers(t *testing.T) {
 func TestLoginThrottleEvictsOldestInsteadOfWipingAll(t *testing.T) {
 	var throttle loginThrottle
 	for i := range maxTrackedClients + 5 {
+		throttle.overflowAt = time.Time{}
 		throttle.reserve("client-" + strconv.Itoa(i))
 	}
 	if len(throttle.clients) != maxTrackedClients {
@@ -460,4 +465,81 @@ func TestSaveHostsWaitsForTheAppLockAndSkipsMissingAppDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.deployBackgroundWithSHA(app, "0123456789abcdef0123456789abcdef01234567")
+}
+
+func TestLoginThrottleFullTableOnlyScansForTheSlotWinner(t *testing.T) {
+	throttle := loginThrottle{clients: map[string]failureWindow{}}
+	for i := range maxTrackedClients {
+		throttle.clients["stale-"+strconv.Itoa(i)] = failureWindow{count: 1, start: time.Now().Add(-2 * loginFailureWindow)}
+	}
+	throttle.overflowAt = time.Now()
+	if throttle.reserve("new-a") {
+		t.Fatal("request inside the overflow second allowed")
+	}
+	if len(throttle.clients) != maxTrackedClients {
+		t.Errorf("table scanned and evicted by a request that lost the slot: %d entries", len(throttle.clients))
+	}
+	throttle.overflowAt = time.Time{}
+	if !throttle.reserve("new-b") {
+		t.Fatal("slot winner refused")
+	}
+	if _, tracked := throttle.clients["new-b"]; !tracked {
+		t.Error("slot winner not tracked after eviction freed room")
+	}
+}
+
+func TestRemoveKeepsTheAppWhenContainerOrRouteRemovalFails(t *testing.T) {
+	store, err := storage.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := apps.App{Name: "site", Repo: "https://github.com/o/r", Branch: "main", Root: ".", Type: apps.Web, Port: 80, Replicas: 1}
+	if err := store.SaveApp(app); err != nil {
+		t.Fatal(err)
+	}
+	caddyStatus := http.StatusOK
+	caddyStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if caddyStatus != http.StatusOK {
+			http.Error(w, "boom", caddyStatus)
+			return
+		}
+		w.Write([]byte("[]"))
+	}))
+	defer caddyStub.Close()
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	dockerPath := filepath.Join(binDir, "docker")
+	server := &Server{Store: store, DockerCLI: &docker.CLI{}, CaddyClient: caddy.NewClient(caddyStub.URL)}
+	attemptRemove := func() int {
+		request := httptest.NewRequest("POST", "/apps/site/delete", nil)
+		request.SetPathValue("name", "site")
+		recorder := httptest.NewRecorder()
+		server.remove(recorder, request)
+		return recorder.Code
+	}
+
+	os.WriteFile(dockerPath, []byte("#!/bin/sh\nexit 1\n"), 0o755)
+	if code := attemptRemove(); code != http.StatusInternalServerError {
+		t.Errorf("container removal failure: got %d, want 500", code)
+	}
+	if _, err := store.GetApp("site"); err != nil {
+		t.Errorf("app record lost after container removal failure: %v", err)
+	}
+
+	os.WriteFile(dockerPath, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	caddyStatus = http.StatusInternalServerError
+	if code := attemptRemove(); code != http.StatusInternalServerError {
+		t.Errorf("route removal failure: got %d, want 500", code)
+	}
+	if _, err := store.GetApp("site"); err != nil {
+		t.Errorf("app record lost after route removal failure: %v", err)
+	}
+
+	caddyStatus = http.StatusOK
+	if code := attemptRemove(); code != http.StatusSeeOther {
+		t.Errorf("clean removal: got %d, want 303", code)
+	}
+	if _, err := store.GetApp("site"); err == nil {
+		t.Error("app record kept after a clean removal")
+	}
 }

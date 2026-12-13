@@ -99,6 +99,11 @@ func (a App) Validate() error {
 
 func (a App) CheckHostsFree(domain string, existing []App) error {
 	reserved := []string{domain, "www." + domain, "console." + domain}
+	for _, other := range existing {
+		if other.Name != a.Name && slices.ContainsFunc(other.Hosts, func(taken string) bool { return strings.EqualFold(taken, Host(a.Name, domain)) }) {
+			return fmt.Errorf("hostname %q is already used by app %s", Host(a.Name, domain), other.Name)
+		}
+	}
 	for _, host := range a.Hosts {
 		if slices.ContainsFunc(reserved, func(name string) bool { return strings.EqualFold(host, name) }) {
 			return fmt.Errorf("hostname %q is reserved for the console", host)

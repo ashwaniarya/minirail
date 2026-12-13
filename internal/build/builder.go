@@ -480,16 +480,19 @@ func LsRemote(githubToken string) func(ctx context.Context, repo, branch string)
 	}
 }
 
-// parseLsRemote expects "<sha>\trefs/heads/<branch>" and accepts only a full SHA.
+// parseLsRemote takes only the line whose ref is exactly refs/heads/<branch> and accepts only a full SHA.
 func parseLsRemote(output []byte, branch string) (string, error) {
-	parts := bytes.Fields(output)
-	if len(parts) < 1 {
-		return "", fmt.Errorf("no commit found for branch %s", branch)
+	for _, line := range bytes.Split(output, []byte("\n")) {
+		parts := bytes.Fields(line)
+		if len(parts) != 2 || string(parts[1]) != "refs/heads/"+branch {
+			continue
+		}
+		if !apps.ValidSHA(string(parts[0])) {
+			return "", fmt.Errorf("ls-remote returned an invalid commit for branch %s", branch)
+		}
+		return string(parts[0]), nil
 	}
-	if !apps.ValidSHA(string(parts[0])) {
-		return "", fmt.Errorf("ls-remote returned an invalid commit for branch %s", branch)
-	}
-	return string(parts[0]), nil
+	return "", fmt.Errorf("no commit found for branch %s", branch)
 }
 
 // Status returns a human-readable build status.

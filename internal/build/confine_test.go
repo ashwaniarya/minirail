@@ -65,3 +65,16 @@ func TestLsRemoteRejectsNonSHA(t *testing.T) {
 		t.Fatalf("got %q, %v", got, err)
 	}
 }
+
+func TestParseLsRemoteIgnoresTailMatchingImpostorBranch(t *testing.T) {
+	impostor := "1111111111111111111111111111111111111111"
+	real := "2222222222222222222222222222222222222222"
+	output := []byte(impostor + "\trefs/heads/x/refs/heads/main\n" + real + "\trefs/heads/main\n")
+	got, err := parseLsRemote(output, "main")
+	if err != nil || got != real {
+		t.Fatalf("got %q, %v; want %s", got, err, real)
+	}
+	if _, err := parseLsRemote([]byte(impostor+"\trefs/heads/x/refs/heads/main\n"), "main"); err == nil {
+		t.Fatal("accepted a line whose ref is not exactly refs/heads/main")
+	}
+}

@@ -214,12 +214,12 @@ func (t *loginThrottle) reserve(client string) bool {
 		return false
 	}
 	untracked := false
-	if !tracked && len(t.clients) >= maxTrackedClients && !t.evict() {
+	if !tracked && len(t.clients) >= maxTrackedClients {
 		if time.Since(t.overflowAt) < time.Second {
 			return false
 		}
 		t.overflowAt = time.Now()
-		untracked = true
+		untracked = !t.evict()
 	}
 	if !untracked {
 		if window.count == 0 {
@@ -951,14 +951,14 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	// Remove containers
 	if err := s.DockerCLI.DeleteAllAppContainers(ctx, name); err != nil {
-		log.Printf("Warning: failed to delete containers: %v", err)
+		fail(w, fmt.Errorf("remove containers: %w", err))
+		return
 	}
 
-	// Remove Caddy route
 	if err := s.CaddyClient.RemoveRoute(ctx, name); err != nil {
-		log.Printf("Warning: failed to remove Caddy route: %v", err)
+		fail(w, fmt.Errorf("remove route: %w", err))
+		return
 	}
 
 	// Delete app from store
