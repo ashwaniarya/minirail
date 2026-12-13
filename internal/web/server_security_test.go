@@ -316,21 +316,100 @@ func holdAppLockSoUnexpectedDeployCannotReachNilBuilder(t *testing.T, server *Se
 	}
 }
 
-func TestLoginThrottleFullTableStillTracksNewClients(t *testing.T) {
-	var throttle loginThrottle
+func fillWithBlockedClients(throttle *loginThrottle) {
 	for i := range maxTrackedClients {
 		for range maxLoginFailures {
 			throttle.reserve("blocked-" + strconv.Itoa(i))
 		}
 	}
-	if !throttle.reserve("newcomer") {
-		t.Fatal("untracked client refused because the table was full")
+}
+
+func TestLoginThrottleBlockedEntriesSurviveFullTableFlood(t *testing.T) {
+	var throttle loginThrottle
+	fillWithBlockedClients(&throttle)
+	for i := range 20 {
+		throttle.overflowAt = time.Time{}
+		throttle.reserve("flood-" + strconv.Itoa(i))
+	}
+	for i := range maxTrackedClients {
+		if !throttle.blocked("blocked-" + strconv.Itoa(i)) {
+			t.Fatalf("blocked-%d lost its lockout", i)
+		}
 	}
 	if len(throttle.clients) != maxTrackedClients {
 		t.Errorf("tracking %d clients, want %d", len(throttle.clients), maxTrackedClients)
 	}
-	if _, kept := throttle.clients["newcomer"]; !kept {
-		t.Error("newcomer not tracked")
+}
+
+func TestLoginThrottleKnownClientStillAuthenticatesWhenTableFull(t *testing.T) {
+	server := &Server{Config: apps.Config{AdminPassword: "pw"}, saturationDelay: func(context.Context) error { return nil }}
+	handler := server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	attempt := func(password string) int {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "198.51.100.7:1"
+		req.SetBasicAuth("admin", password)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if got := attempt("pw"); got != http.StatusOK {
+		t.Fatalf("first login: got %d", got)
+	}
+	fillWithBlockedClients(&server.loginFailures)
+	for range 20 {
+		server.loginFailures.overflowAt = time.Time{}
+		server.loginFailures.reserve("flood")
+	}
+	if got := attempt("wrong"); got != http.StatusUnauthorized {
+		t.Errorf("known client wrong password: got %d, want 401", got)
+	}
+	if got := attempt("pw"); got != http.StatusOK {
+		t.Errorf("known client correct password: got %d, want 200", got)
+	}
+	for range maxLoginFailures {
+		attempt("wrong")
+	}
+	if got := attempt("pw"); got != http.StatusTooManyRequests {
+		t.Errorf("known client keeps its own limit: got %d, want 429", got)
+	}
+}
+
+func TestLoginThrottleOverflowAllowsOneAttemptPerSecond(t *testing.T) {
+	var throttle loginThrottle
+	fillWithBlockedClients(&throttle)
+	if !throttle.reserve("new-a") {
+		t.Fatal("first overflow attempt refused")
+	}
+	if throttle.reserve("new-b") {
+		t.Error("second overflow attempt within a second allowed")
+	}
+	throttle.overflowAt = time.Now().Add(-2 * time.Second)
+	if !throttle.reserve("new-c") {
+		t.Error("overflow attempt after a second refused")
+	}
+	if len(throttle.clients) != maxTrackedClients {
+		t.Errorf("overflow clients were tracked: %d entries", len(throttle.clients))
+	}
+}
+
+func TestLoginThrottleKnownClientsCappedAtSixtyFour(t *testing.T) {
+	var throttle loginThrottle
+	for i := range maxKnownClients + 10 {
+		client := "admin-" + strconv.Itoa(i)
+		throttle.reserve(client)
+		throttle.refund(client)
+	}
+	known := 0
+	for _, window := range throttle.clients {
+		if window.knownSeq != 0 {
+			known++
+		}
+	}
+	if known != maxKnownClients {
+		t.Errorf("%d known clients, want %d", known, maxKnownClients)
+	}
+	if throttle.clients["admin-0"].knownSeq != 0 || throttle.clients["admin-73"].knownSeq == 0 {
+		t.Error("oldest known did not lose the flag first")
 	}
 }
 
@@ -343,8 +422,8 @@ func TestLoginThrottleRefundKeepsEarlierFailures(t *testing.T) {
 		t.Errorf("count after refund %d, want 1", got)
 	}
 	throttle.refund("client")
-	if _, kept := throttle.clients["client"]; kept {
-		t.Error("entry kept at zero")
+	if window := throttle.clients["client"]; window.count != 0 || window.knownSeq == 0 {
+		t.Errorf("want known entry at zero, got %+v", window)
 	}
 }
 

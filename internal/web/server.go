@@ -44,6 +44,7 @@ const (
 	maxLoginFailures        = 5
 	loginFailureWindow      = 15 * time.Minute
 	maxTrackedClients       = 10000
+	maxKnownClients         = 64
 	maxGlobalLoginFailures  = 200
 	loginSaturationDelay    = time.Second
 	maxRememberedDeliveries = 1024
@@ -156,14 +157,17 @@ func (q *deployQueue) dequeue(app string, entry *pendingDeploy) {
 }
 
 type failureWindow struct {
-	count int
-	start time.Time
+	count    int
+	start    time.Time
+	knownSeq uint64
 }
 
 type loginThrottle struct {
-	mu      sync.Mutex
-	clients map[string]failureWindow
-	global  failureWindow
+	mu         sync.Mutex
+	clients    map[string]failureWindow
+	global     failureWindow
+	knownSeq   uint64
+	overflowAt time.Time
 }
 
 func (t *loginThrottle) overCeiling() bool {
@@ -172,15 +176,27 @@ func (t *loginThrottle) overCeiling() bool {
 	return time.Since(t.global.start) <= loginFailureWindow && t.global.count >= maxGlobalLoginFailures
 }
 
+func (t *loginThrottle) expire(client string, window failureWindow) failureWindow {
+	if time.Since(window.start) <= loginFailureWindow {
+		return window
+	}
+	if window.knownSeq == 0 {
+		delete(t.clients, client)
+		return failureWindow{}
+	}
+	window = failureWindow{knownSeq: window.knownSeq}
+	t.clients[client] = window
+	return window
+}
+
 func (t *loginThrottle) blocked(client string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	window, ok := t.clients[client]
-	if ok && time.Since(window.start) > loginFailureWindow {
-		delete(t.clients, client)
-		return false
+	if ok {
+		window = t.expire(client, window)
 	}
-	return ok && window.count >= maxLoginFailures
+	return window.count >= maxLoginFailures
 }
 
 func (t *loginThrottle) reserve(client string) bool {
@@ -190,21 +206,28 @@ func (t *loginThrottle) reserve(client string) bool {
 		t.clients = map[string]failureWindow{}
 	}
 	window, tracked := t.clients[client]
-	if tracked && time.Since(window.start) > loginFailureWindow {
-		delete(t.clients, client)
-		window, tracked = failureWindow{}, false
+	if tracked {
+		window = t.expire(client, window)
+		_, tracked = t.clients[client]
 	}
 	if tracked && window.count >= maxLoginFailures {
 		return false
 	}
-	if !tracked && len(t.clients) >= maxTrackedClients {
-		t.evict()
+	untracked := false
+	if !tracked && len(t.clients) >= maxTrackedClients && !t.evict() {
+		if time.Since(t.overflowAt) < time.Second {
+			return false
+		}
+		t.overflowAt = time.Now()
+		untracked = true
 	}
-	if window.count == 0 {
-		window.start = time.Now()
+	if !untracked {
+		if window.count == 0 {
+			window.start = time.Now()
+		}
+		window.count++
+		t.clients[client] = window
 	}
-	window.count++
-	t.clients[client] = window
 	if t.global.count == 0 || time.Since(t.global.start) > loginFailureWindow {
 		t.global = failureWindow{start: time.Now()}
 	}
@@ -212,46 +235,64 @@ func (t *loginThrottle) reserve(client string) bool {
 	return true
 }
 
-func (t *loginThrottle) evict() {
-	// shortcut: an attacker with more source addresses than table slots is limited only by the saturation delay; the 12-char password rule is the real bound
-	var oldestClient, oldestBlocked string
-	var oldestStart, oldestBlockedStart time.Time
+// Blocked and known entries are never evicted; with no room left, untracked clients share one attempt per second, which hard-bounds guessing.
+func (t *loginThrottle) evict() bool {
+	var oldestClient string
+	var oldestStart time.Time
 	for client, window := range t.clients {
+		if window.knownSeq != 0 {
+			continue
+		}
 		if time.Since(window.start) > loginFailureWindow {
 			delete(t.clients, client)
 			continue
 		}
-		if window.count >= maxLoginFailures {
-			if oldestBlocked == "" || window.start.Before(oldestBlockedStart) {
-				oldestBlocked, oldestBlockedStart = client, window.start
-			}
-			continue
-		}
-		if oldestClient == "" || window.start.Before(oldestStart) {
+		if window.count < maxLoginFailures && (oldestClient == "" || window.start.Before(oldestStart)) {
 			oldestClient, oldestStart = client, window.start
 		}
 	}
-	if len(t.clients) < maxTrackedClients {
-		return
+	if len(t.clients) >= maxTrackedClients && oldestClient != "" {
+		delete(t.clients, oldestClient)
 	}
-	if oldestClient == "" {
-		oldestClient = oldestBlocked
-	}
-	delete(t.clients, oldestClient)
+	return len(t.clients) < maxTrackedClients
 }
 
 func (t *loginThrottle) refund(client string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if window, ok := t.clients[client]; ok {
-		if window.count--; window.count <= 0 {
-			delete(t.clients, client)
-		} else {
-			t.clients[client] = window
+		newlyKnown := window.knownSeq == 0
+		t.knownSeq++
+		window.knownSeq = t.knownSeq
+		if window.count > 0 {
+			window.count--
+		}
+		t.clients[client] = window
+		if newlyKnown {
+			t.trimKnown()
 		}
 	}
 	if t.global.count > 0 {
 		t.global.count--
+	}
+}
+
+func (t *loginThrottle) trimKnown() {
+	known, oldestClient := 0, ""
+	var oldestSeq uint64
+	for client, window := range t.clients {
+		if window.knownSeq == 0 {
+			continue
+		}
+		known++
+		if oldestClient == "" || window.knownSeq < oldestSeq {
+			oldestClient, oldestSeq = client, window.knownSeq
+		}
+	}
+	if known > maxKnownClients {
+		window := t.clients[oldestClient]
+		window.knownSeq = 0
+		t.clients[oldestClient] = window
 	}
 }
 
