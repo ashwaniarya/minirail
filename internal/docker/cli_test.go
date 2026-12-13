@@ -299,3 +299,11 @@ func TestMultilineEnvCannotSteerDockerClient(t *testing.T) {
 		t.Fatalf("CreateContainer err = %v, want reserved-name refusal", err)
 	}
 }
+
+func TestStaleImageRefsKeepsCurrentAndPrevious(t *testing.T) {
+	listing := "minirail/shop:cccc\nminirail/shop:bbbb\nminirail/shop:aaaa\nminirail/shop-two:dddd\nminirail/shop:<none>"
+	stale := staleImageRefs(listing, "minirail/shop", "cccc", "bbbb")
+	if len(stale) != 1 || stale[0] != "minirail/shop:aaaa" {
+		t.Fatalf("stale = %v, want [minirail/shop:aaaa]", stale)
+	}
+}

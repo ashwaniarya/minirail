@@ -462,3 +462,42 @@ func (c *CLI) PullImage(ctx context.Context, imageRef string) error {
 
 	return nil
 }
+
+// PruneAppImages removes the app's images except the newly deployed one and the previous one.
+func (c *CLI) PruneAppImages(ctx context.Context, app apps.App, imageRef, previousSHA string) error {
+	if err := app.Validate(); err != nil {
+		return err
+	}
+	repo := strings.TrimSuffix(imageRef, ":"+ParseImageSHA(imageRef))
+	if !strings.HasSuffix(repo, "/"+app.Name) {
+		return fmt.Errorf("image %q does not belong to app %s", imageRef, app.Name)
+	}
+	listing, err := runDocker(ctx, "images", "--format", "{{.Repository}}:{{.Tag}}", repo)
+	if err != nil {
+		return err
+	}
+	stale := staleImageRefs(listing, repo, ParseImageSHA(imageRef), previousSHA)
+	if len(stale) == 0 {
+		return nil
+	}
+	_, err = runDocker(ctx, append([]string{"rmi"}, stale...)...)
+	return err
+}
+
+func staleImageRefs(listing, repo string, keepTags ...string) []string {
+	var stale []string
+	for _, ref := range strings.Fields(listing) {
+		tag, found := strings.CutPrefix(ref, repo+":")
+		if !found || tag == "<none>" {
+			continue
+		}
+		keep := false
+		for _, keepTag := range keepTags {
+			keep = keep || tag == keepTag
+		}
+		if !keep {
+			stale = append(stale, ref)
+		}
+	}
+	return stale
+}
