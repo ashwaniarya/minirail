@@ -12,13 +12,85 @@ import (
 
 func TestContainerRunArgsCPULimit(t *testing.T) {
 	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
-	defaultArgs := (&CLI{}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil)
+	defaultArgs := (&CLI{}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
 	if got := flagValue(defaultArgs, "--cpus"); got != DefaultCPULimit {
 		t.Fatalf("default --cpus = %q, want %s", got, DefaultCPULimit)
 	}
-	custom := (&CLI{CPULimit: "1.5"}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil)
+	custom := (&CLI{CPULimit: "1.5"}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
 	if got := flagValue(custom, "--cpus"); got != "1.5" {
 		t.Fatalf("custom --cpus = %q", got)
+	}
+}
+
+func TestContainerRunArgsHardening(t *testing.T) {
+	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
+	env := map[string]string{"API_KEY": "secret123", "PEM": "line1\nline2"}
+	args := (&CLI{UsePublishedPorts: true}).containerRunArgs(app, "minirail/myapp:abc", "abc", env, "/tmp/myapp.env")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--cap-drop=ALL",
+		"--cap-add=NET_BIND_SERVICE",
+		"--security-opt no-new-privileges",
+		"--pids-limit 512",
+		"--log-opt max-size=10m",
+		"--log-opt max-file=3",
+		"--network minirail-net-myapp",
+		"--env-file /tmp/myapp.env",
+		"-e PEM",
+		"-p 127.0.0.1::8080",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("args missing %q: %s", want, joined)
+		}
+	}
+	for _, leaked := range []string{"secret123", "line1", "0.0.0.0"} {
+		if strings.Contains(joined, leaked) {
+			t.Errorf("args contain %q: %s", leaked, joined)
+		}
+	}
+	if args[len(args)-1] != "minirail/myapp:abc" {
+		t.Errorf("image must be last, got %q", args[len(args)-1])
+	}
+}
+
+func TestWriteEnvFile(t *testing.T) {
+	path, err := writeEnvFile(map[string]string{"API_KEY": "secret123", "PEM": "line1\nline2"})
+	if err != nil {
+		t.Fatalf("writeEnvFile: %v", err)
+	}
+	defer os.Remove(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Errorf("env file mode = %o, want 600", mode)
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != "API_KEY=secret123\n" {
+		t.Errorf("env file = %q", data)
+	}
+}
+
+func TestPickPlatformContainer(t *testing.T) {
+	listing := "minirail-evil-web\ttrue\nminirail-caddy-local\t"
+	if got := pickPlatformContainer(listing); got != "minirail-caddy-local" {
+		t.Errorf("pickPlatformContainer = %q", got)
+	}
+	if got := pickPlatformContainer(""); got != "" {
+		t.Errorf("empty listing = %q", got)
+	}
+}
+
+func TestHasPlatformDatabase(t *testing.T) {
+	if !hasPlatformDatabase(map[string]string{"DATABASE_URL": "postgres://app_x:pw@postgres:5432/app_x"}) {
+		t.Error("platform DATABASE_URL should need postgres")
+	}
+	if hasPlatformDatabase(map[string]string{"DATABASE_URL": "postgres://u:pw@db.example.com:5432/x"}) {
+		t.Error("external DATABASE_URL must not need postgres")
+	}
+	if hasPlatformDatabase(nil) {
+		t.Error("no env must not need postgres")
 	}
 }
 

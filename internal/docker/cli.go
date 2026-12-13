@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 
 	"minirail/internal/apps"
+	"minirail/internal/pg"
 )
 
 const (
@@ -15,11 +18,15 @@ const (
 	LabelApp       = "minirail.app"
 	LabelType      = "minirail.type"
 	LabelSHA       = "minirail.sha"
-	NetworkName    = "minirail"
+	LabelPostgres  = "minirail.postgres"
+	// NetworkName is the platform network. Caddy and Postgres live on it;
+	// each app gets its own network (appNetwork) so tenants cannot reach each other.
+	NetworkName = "minirail"
 	// DefaultCPULimit is one CPU. 0.1 starves a real app on a small VPS.
 	// APP_CPU_LIMIT overrides it (Docker's --cpus value, for example "0.5" or "2").
 	DefaultCPULimit = "1"
 	defaultMemory   = "512m"
+	pidsLimit       = "512"
 )
 
 // CLI manages Docker containers using the docker CLI.
@@ -35,23 +42,139 @@ type CLI struct {
 
 // NewCLI creates a Docker CLI manager.
 func NewCLI(registry, registryUser, registryPass, pgURL string, usePublishedPorts bool) (*CLI, error) {
-	// Ensure minirail network exists
-	cmd := exec.Command("docker", "network", "inspect", NetworkName)
-	if err := cmd.Run(); err != nil {
-		// Create network
-		cmd = exec.Command("docker", "network", "create", NetworkName)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("create network: %w: %s", err, output)
-		}
+	ctx := context.Background()
+	if err := ensureNetwork(ctx, NetworkName); err != nil {
+		return nil, err
 	}
 
-	return &CLI{
+	cli := &CLI{
 		Registry:          registry,
 		RegistryUser:      registryUser,
 		RegistryPass:      registryPass,
 		PostgresURL:       pgURL,
 		UsePublishedPorts: usePublishedPorts,
-	}, nil
+	}
+	cli.reconnectPlatform(ctx)
+	return cli, nil
+}
+
+func appNetwork(appName string) string {
+	return "minirail-net-" + appName
+}
+
+func runDocker(ctx context.Context, args ...string) (string, error) {
+	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("docker %s: %w: %s", strings.Join(args[:2], " "), err, output)
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
+func ensureNetwork(ctx context.Context, network string) error {
+	if _, err := runDocker(ctx, "network", "inspect", network); err == nil {
+		return nil
+	}
+	_, err := runDocker(ctx, "network", "create", network)
+	return err
+}
+
+// platformContainer finds the Caddy or Postgres container by its compose
+// service name, so the local and VPS stacks need no extra configuration.
+func platformContainer(ctx context.Context, service string) string {
+	listing, _ := runDocker(ctx, "ps",
+		"--filter", "network="+NetworkName,
+		"--filter", "label=com.docker.compose.service="+service,
+		"--format", fmt.Sprintf(`{{.Names}}\t{{.Label "%s"}}`, LabelManagedBy),
+	)
+	return pickPlatformContainer(listing)
+}
+
+// pickPlatformContainer skips app containers: an image can carry a forged
+// compose label, but only minirail sets the managed label at run time.
+func pickPlatformContainer(listing string) string {
+	for _, line := range strings.Split(listing, "\n") {
+		name, managed, _ := strings.Cut(line, "\t")
+		if name != "" && managed != "true" {
+			return name
+		}
+	}
+	return ""
+}
+
+func hasPlatformDatabase(env map[string]string) bool {
+	parsed, err := url.Parse(env["DATABASE_URL"])
+	return err == nil && parsed.Hostname() == pg.AppNetworkHost
+}
+
+func networkConnect(ctx context.Context, network, container string, options ...string) error {
+	args := append([]string{"network", "connect"}, options...)
+	_, err := runDocker(ctx, append(args, network, container)...)
+	if err != nil && !strings.Contains(err.Error(), "already exists") {
+		return err
+	}
+	return nil
+}
+
+// connectPlatform joins Caddy to the app network, and Postgres only when the
+// app has a platform database.
+func connectPlatform(ctx context.Context, appName string, needsPostgres bool) error {
+	network := appNetwork(appName)
+	caddy := platformContainer(ctx, "caddy")
+	if caddy == "" {
+		return fmt.Errorf("no caddy container on network %s", NetworkName)
+	}
+	if err := networkConnect(ctx, network, caddy); err != nil {
+		return err
+	}
+	postgres := platformContainer(ctx, "postgres")
+	if !needsPostgres {
+		if postgres != "" {
+			runDocker(ctx, "network", "disconnect", network, postgres) // Ignore error if not connected
+		}
+		return nil
+	}
+	if postgres == "" {
+		return fmt.Errorf("no postgres container on network %s", NetworkName)
+	}
+	return networkConnect(ctx, network, postgres, "--alias", pg.AppNetworkHost)
+}
+
+// reconnectPlatform restores app network links at startup. Recreating the
+// Caddy or Postgres container (compose up) drops every link made by hand.
+func (c *CLI) reconnectPlatform(ctx context.Context) {
+	listing, _ := runDocker(ctx, "ps", "-a",
+		"--filter", fmt.Sprintf("label=%s=true", LabelManagedBy),
+		"--format", fmt.Sprintf(`{{.Label "%s"}}\t{{.Label "%s"}}`, LabelApp, LabelPostgres),
+	)
+	for _, line := range strings.Split(listing, "\n") {
+		appName, needsPostgres, _ := strings.Cut(line, "\t")
+		if appName == "" {
+			continue
+		}
+		// Best effort: containers from before per-app networks have no network to join.
+		connectPlatform(ctx, appName, needsPostgres == "true")
+	}
+}
+
+// writeEnvFile writes env in docker --env-file format to a 0600 temp file so
+// values stay out of the docker argv. Multi-line values cannot be expressed
+// in that format; containerRunArgs passes those by name instead.
+func writeEnvFile(env map[string]string) (string, error) {
+	file, err := os.CreateTemp("", "minirail-env-*")
+	if err != nil {
+		return "", fmt.Errorf("create env file: %w", err)
+	}
+	defer file.Close()
+	for key, value := range env {
+		if strings.Contains(value, "\n") {
+			continue
+		}
+		if _, err := fmt.Fprintf(file, "%s=%s\n", key, value); err != nil {
+			os.Remove(file.Name())
+			return "", fmt.Errorf("write env file: %w", err)
+		}
+	}
+	return file.Name(), nil
 }
 
 // CreateContainer creates and starts a container for the app.
@@ -62,9 +185,29 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerName)
 	cmd.Run() // Ignore error if container doesn't exist
 
-	args := c.containerRunArgs(app, imageRef, deployedSHA, env)
+	if err := ensureNetwork(ctx, appNetwork(app.Name)); err != nil {
+		return "", err
+	}
+	if err := connectPlatform(ctx, app.Name, hasPlatformDatabase(env)); err != nil {
+		return "", err
+	}
+
+	envFile, err := writeEnvFile(env)
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(envFile)
+
+	args := c.containerRunArgs(app, imageRef, deployedSHA, env, envFile)
 
 	cmd = exec.CommandContext(ctx, "docker", args...)
+	// docker run reads `-e KEY` values from its own environment.
+	cmd.Env = os.Environ()
+	for key, value := range env {
+		if strings.Contains(value, "\n") {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("docker run: %w: %s", err, output)
@@ -158,7 +301,7 @@ func (c *CLI) GetContainerLogs(ctx context.Context, containerID string, follow b
 	return output, nil
 }
 
-// DeleteAllAppContainers removes all containers for an app.
+// DeleteAllAppContainers removes all containers for an app and its network.
 func (c *CLI) DeleteAllAppContainers(ctx context.Context, appName string) error {
 	containers, err := c.ListAppContainers(ctx, appName)
 	if err != nil {
@@ -171,13 +314,24 @@ func (c *CLI) DeleteAllAppContainers(ctx context.Context, appName string) error 
 		}
 	}
 
+	network := appNetwork(appName)
+	for _, service := range []string{"caddy", "postgres"} {
+		if container := platformContainer(ctx, service); container != "" {
+			runDocker(ctx, "network", "disconnect", "-f", network, container) // Ignore error if not connected
+		}
+	}
+	// An app created before per-app networks has none to remove.
+	if _, err := runDocker(ctx, "network", "rm", network); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such network") && !strings.Contains(err.Error(), "not found") {
+		return err
+	}
+
 	return nil
 }
 
-// GetContainerIP returns the IP address of a container in the minirail network.
+// GetContainerIP returns the IP address of a container in its app network.
 func (c *CLI) GetContainerIP(ctx context.Context, containerID string) (string, error) {
 	cmd := exec.CommandContext(ctx, "docker", "inspect",
-		"--format", fmt.Sprintf("{{.NetworkSettings.Networks.%s.IPAddress}}", NetworkName),
+		"--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
 		containerID,
 	)
 
@@ -188,7 +342,7 @@ func (c *CLI) GetContainerIP(ctx context.Context, containerID string) (string, e
 
 	ip := strings.TrimSpace(string(output))
 	if ip == "" || ip == "<no value>" {
-		return "", fmt.Errorf("container not in %s network", NetworkName)
+		return "", fmt.Errorf("container %s has no network address", containerID)
 	}
 
 	return ip, nil
@@ -208,7 +362,7 @@ func containerName(appName string, appType apps.Type) string {
 }
 
 // containerRunArgs builds the docker run argv for one app container.
-func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env map[string]string) []string {
+func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env map[string]string, envFile string) []string {
 	name := containerName(app.Name, app.Type)
 	cpu := c.CPULimit
 	if cpu == "" {
@@ -217,25 +371,37 @@ func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env m
 	args := []string{
 		"run", "-d",
 		"--name", name,
-		"--network", NetworkName,
+		"--network", appNetwork(app.Name),
 		"--restart", "unless-stopped",
 		"--memory", defaultMemory,
 		"--cpus", cpu,
+		"--cap-drop=ALL",
+		"--cap-add=NET_BIND_SERVICE",
+		"--security-opt", "no-new-privileges",
+		"--pids-limit", pidsLimit,
+		"--log-opt", "max-size=10m",
+		"--log-opt", "max-file=3",
 		"--label", fmt.Sprintf("%s=true", LabelManagedBy),
 		"--label", fmt.Sprintf("%s=%s", LabelApp, app.Name),
 		"--label", fmt.Sprintf("%s=%s", LabelType, app.Type),
 		"--label", fmt.Sprintf("%s=%s", LabelSHA, deployedSHA),
+		"--label", fmt.Sprintf("%s=%t", LabelPostgres, hasPlatformDatabase(env)),
 	}
 	if app.Type == apps.Web {
 		args = append(args, "-e", fmt.Sprintf("PORT=%d", app.Port))
 	}
+	if envFile != "" {
+		args = append(args, "--env-file", envFile)
+	}
 	for key, value := range env {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", key, value))
+		if strings.Contains(value, "\n") {
+			args = append(args, "-e", key)
+		}
 	}
 	// Published ports are only the broken-bridge fallback.
-	// The default path is the container name on the minirail network.
+	// The default path is the container name on the app network.
 	if app.Type == apps.Web && c.UsePublishedPorts {
-		args = append(args, "-p", fmt.Sprintf("0.0.0.0::%d", app.Port))
+		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", app.Port))
 	}
 	return append(args, imageRef)
 }
