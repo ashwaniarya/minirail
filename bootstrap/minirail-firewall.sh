@@ -31,7 +31,7 @@ main() {
 }
 
 validate_ports() {
-    if ! [[ "$MINIRAIL_PORT" =~ ^[0-9]{4,5}$ ]] || (( MINIRAIL_PORT < 1024 || MINIRAIL_PORT > 65535 )); then
+    if ! [[ "$MINIRAIL_PORT" =~ ^[1-9][0-9]{3,4}$ ]] || (( MINIRAIL_PORT < 1024 || MINIRAIL_PORT > 65535 )); then
         echo "MINIRAIL_PORT must be a number from 1024 to 65535."
         exit 1
     fi

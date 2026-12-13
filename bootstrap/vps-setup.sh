@@ -36,7 +36,7 @@ MINIRAIL_FIREWALL_ENV="${MINIRAIL_FIREWALL_ENV:-/etc/minirail/firewall.env}"
 MINIRAIL_FIREWALL_UNIT="${MINIRAIL_FIREWALL_UNIT:-/etc/systemd/system/minirail-firewall.service}"
 DOCKER_DROPIN_DIR="${DOCKER_DROPIN_DIR:-/etc/systemd/system/docker.service.d}"
 SSH_SOCKET_DROPIN_DIR="${SSH_SOCKET_DROPIN_DIR:-/etc/systemd/system/ssh.socket.d}"
-MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+MINIRAIL_PORT="${MINIRAIL_PORT:-}"
 POSTGRES_HOST_PORT="${POSTGRES_PORT:-5432}"
 MINIRAIL_USER="${MINIRAIL_USER:-minirail}"
 MINIRAIL_FIREWALL="${MINIRAIL_FIREWALL:-iptables}"
@@ -97,7 +97,17 @@ require_args() {
     validate_inputs
 }
 
+resolve_console_port() {
+    [[ -z "$MINIRAIL_PORT" ]] || return 0
+    if [[ -f "$MINIRAIL_ENV_FILE" ]]; then
+        MINIRAIL_PORT="$(sed -n 's/^MINIRAIL_PORT=//p' "$MINIRAIL_ENV_FILE" | tail -n 1)"
+        [[ -n "$MINIRAIL_PORT" ]] || MINIRAIL_PORT="$(sed -n 's/^ADDR=.*://p' "$MINIRAIL_ENV_FILE" | tail -n 1)"
+    fi
+    MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+}
+
 validate_inputs() {
+    resolve_console_port
     local label_pattern='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
     if ! [[ "$DOMAIN" =~ ^${label_pattern}(\.${label_pattern})+$ ]]; then
         echo "DOMAIN must be a hostname such as apps.example.com."
@@ -111,7 +121,7 @@ validate_inputs() {
         echo "SSH_PORT must be a number from 1 to 65535."
         exit 1
     fi
-    if ! [[ "$MINIRAIL_PORT" =~ ^[0-9]{4,5}$ ]] || (( MINIRAIL_PORT < 1024 || MINIRAIL_PORT > 65535 )); then
+    if ! [[ "$MINIRAIL_PORT" =~ ^[1-9][0-9]{3,4}$ ]] || (( MINIRAIL_PORT < 1024 || MINIRAIL_PORT > 65535 )); then
         echo "MINIRAIL_PORT must be a number from 1024 to 65535."
         exit 1
     fi
@@ -223,6 +233,7 @@ setup_firewall() {
 # every Docker start. Nothing here edits /etc/iptables/rules.v4, so the
 # distro's own chains are left alone.
 install_firewall_service() {
+    resolve_console_port
     install -d -m 0755 "$(dirname "$MINIRAIL_FIREWALL_ENV")"
     install -m 0755 "$SCRIPT_DIR/minirail-firewall.sh" "$MINIRAIL_FIREWALL_BIN"
     printf 'MINIRAIL_FIREWALL=%s\nMINIRAIL_PORT=%s\nCADDY_NET_IP=%s\nSSH_PORT=%s\n' \
@@ -396,7 +407,9 @@ write_env() {
             "MINIRAIL_NET_SUBNET=${MINIRAIL_NET_SUBNET}" \
             "MINIRAIL_NET_IP_RANGE=${MINIRAIL_NET_IP_RANGE}" \
             "CADDY_ADMIN_URL=http://${CADDY_ADMIN_IP}:2019" \
-            "APP_CPU_LIMIT=${APP_CPU_LIMIT}"
+            "APP_CPU_LIMIT=${APP_CPU_LIMIT}" \
+            "ADDR=:${MINIRAIL_PORT}" \
+            "MINIRAIL_PORT=${MINIRAIL_PORT}"
         echo "Keeping secrets already in ${MINIRAIL_ENV_FILE}"
         return 0
     fi

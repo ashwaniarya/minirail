@@ -226,7 +226,7 @@ cat > "$bin/iptables" <<STUB
 echo "iptables \$*" >> "$log"
 exit 0
 STUB
-for bad_port in 80 1023 65536 abc 8080x; do
+for bad_port in 80 1023 65536 abc 8080x 08080 02222; do
     mark="$(wc -l < "$log")"
     if PATH="$bin:$PATH" MINIRAIL_FIREWALL=iptables MINIRAIL_PORT="$bad_port" bash "$root/bootstrap/minirail-firewall.sh" >/dev/null 2>&1; then
         fail "firewall script accepted MINIRAIL_PORT='$bad_port'"
@@ -325,6 +325,41 @@ if grep -rn 'rules\.v[46]\|iptables-save' "$root/bootstrap/vps-setup.sh" "$root/
     fail "setup scripts still reference rules.v4/rules.v6 or iptables-save outside comments"
 fi
 rm -rf "$fw_dir"
+
+# A plain re-run keeps the console port of the first run; an explicit port updates app and firewall.
+port_dir="$(mktemp -d)"
+port_env_file="$port_dir/.env"
+install_with_port() {
+    (
+        MINIRAIL_PORT="$1"
+        MINIRAIL_ENV_FILE="$port_env_file"
+        MINIRAIL_FIREWALL_BIN="$port_dir/minirail-firewall"
+        MINIRAIL_FIREWALL_ENV="$port_dir/firewall.env"
+        MINIRAIL_FIREWALL_UNIT="$port_dir/minirail-firewall.service"
+        DOCKER_DROPIN_DIR="$port_dir/docker.service.d"
+        MINIRAIL_PASSWORD_FILE="$port_dir/password"
+        PATH="$bin:$PATH"
+        MINIRAIL_FIREWALL=iptables
+        DOMAIN=apps.example.com
+        ACME_EMAIL=a@example.com
+        SSH_PORT=22
+        printf 'secret\n' > "$MINIRAIL_PASSWORD_FILE"
+        validate_inputs
+        install_firewall_service
+        write_env
+    ) >/dev/null
+}
+install_with_port 9000
+grep -qx 'MINIRAIL_PORT=9000' "$port_dir/firewall.env" || fail "first run did not write custom port to firewall env"
+install_with_port ""
+grep -qx 'MINIRAIL_PORT=9000' "$port_dir/firewall.env" || fail "re-run without MINIRAIL_PORT lost the custom port in firewall env"
+grep -qx 'MINIRAIL_PORT=9000' "$port_env_file" || fail "re-run without MINIRAIL_PORT changed the service env"
+install_with_port 9100
+for file in "$port_dir/firewall.env" "$port_env_file"; do
+    grep -qx 'MINIRAIL_PORT=9100' "$file" || fail "explicit port not written to $file"
+done
+grep -qx 'ADDR=:9100' "$port_env_file" || fail "explicit port not written to ADDR"
+rm -rf "$port_dir"
 
 # Platform files must be world-readable (Caddy runs with cap_drop ALL) even under umask 077.
 platform_dir="$(mktemp -d)"
