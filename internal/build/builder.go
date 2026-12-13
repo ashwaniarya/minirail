@@ -209,14 +209,8 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 		return fmt.Errorf("git remote: %w: %s", err, output)
 	}
 
-	// Set up credential helper for GitHub token
-	credHelper := fmt.Sprintf("!f() { echo username=x-access-token; echo password=%s; }; f", b.GitHubToken)
-	cmd = exec.CommandContext(ctx, "git", "-C", repoDir, "config", "credential.helper", credHelper)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git config: %w: %s", err, output)
-	}
-
 	cmd = exec.CommandContext(ctx, "git", "-C", repoDir, "fetch", "--depth", "1", "origin", sha)
+	cmd.Env = append(os.Environ(), gitAuthEnv(b.GitHubToken)...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git fetch: %w: %s", err, output)
 	}
@@ -224,6 +218,10 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 	cmd = exec.CommandContext(ctx, "git", "-C", repoDir, "checkout", "FETCH_HEAD")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git checkout: %w: %s", err, output)
+	}
+
+	if err := os.RemoveAll(filepath.Join(repoDir, ".git")); err != nil {
+		return fmt.Errorf("remove .git: %w", err)
 	}
 
 	return nil
@@ -381,15 +379,22 @@ func CreateTarArchive(srcDir string) (io.Reader, error) {
 	return &buf, nil
 }
 
+// gitAuthEnv hands the token to git through the environment, so it never reaches argv or .git/config.
+func gitAuthEnv(token string) []string {
+	return []string{
+		"MINIRAIL_GIT_TOKEN=" + token,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=credential.helper",
+		`GIT_CONFIG_VALUE_0=!f() { echo username=x-access-token; echo "password=$MINIRAIL_GIT_TOKEN"; }; f`,
+	}
+}
+
 // LsRemote resolves a branch to a commit SHA using git ls-remote.
 func LsRemote(githubToken string) func(ctx context.Context, repo, branch string) (string, error) {
 	return func(ctx context.Context, repo, branch string) (string, error) {
-		credHelper := fmt.Sprintf("!f() { echo username=x-access-token; echo password=%s; }; f", githubToken)
-
-		cmd := exec.CommandContext(ctx, "git",
-			"-c", fmt.Sprintf("credential.helper=%s", credHelper),
-			"ls-remote", repo, branch,
-		)
+		cmd := exec.CommandContext(ctx, "git", "ls-remote", repo, branch)
+		cmd.Env = append(os.Environ(), gitAuthEnv(githubToken)...)
 
 		output, err := cmd.CombinedOutput()
 		if err != nil {
