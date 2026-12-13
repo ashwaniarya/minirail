@@ -22,7 +22,7 @@ fi
 [ -n "$caller_caddy_admin_port" ] && CADDY_ADMIN_PORT="$caller_caddy_admin_port"
 [ -n "$caller_admin_password" ] && ADMIN_PASSWORD="$caller_admin_password"
 if [ -z "${MINIRAIL_PORT:-}" ] && [ -n "${ADDR:-}" ]; then
-    MINIRAIL_PORT="${ADDR#:}"
+    MINIRAIL_PORT="${ADDR##*:}"
 fi
 MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-80}"

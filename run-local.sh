@@ -109,14 +109,16 @@ fi
 
 # ADDR is not a second knob. An older .env.local may only have ADDR.
 if [ -z "${MINIRAIL_PORT:-}" ] && [ -n "${ADDR:-}" ]; then
-    MINIRAIL_PORT="${ADDR#:}"
+    MINIRAIL_PORT="${ADDR##*:}"
 fi
 
 MINIRAIL_PORT="${MINIRAIL_PORT:-$default_minirail_port}"
 POSTGRES_PORT="${POSTGRES_PORT:-$default_postgres_port}"
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-$default_caddy_http_port}"
 CADDY_ADMIN_PORT="${CADDY_ADMIN_PORT:-$default_caddy_admin_port}"
-ADDR=":${MINIRAIL_PORT}"
+# shortcut: Linux binds all interfaces so Caddy can reach host-gateway, restrict with a firewall or bind the docker0 IP when this leaves dev.
+if [ "$(uname)" = "Darwin" ]; then console_bind_host=127.0.0.1; else console_bind_host=; fi
+ADDR="${console_bind_host}:${MINIRAIL_PORT}"
 if [ -z "${POSTGRES_PASSWORD:-}" ]; then
     POSTGRES_PASSWORD="$(openssl rand -hex 24)"
 fi
@@ -208,7 +210,7 @@ set -a
 # shellcheck disable=SC1091
 source .env.local
 set +a
-ADDR=":${MINIRAIL_PORT}"
+ADDR="${console_bind_host}:${MINIRAIL_PORT}"
 export ADDR MINIRAIL_PORT
 if [ -n "$clone_delay" ]; then
     export MINIRAIL_CLONE_DELAY="$clone_delay"

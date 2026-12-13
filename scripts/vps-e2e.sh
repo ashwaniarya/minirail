@@ -162,7 +162,7 @@ go build -o "$work/minirail" ./cmd/minirail
     printf 'ADMIN_PASSWORD=%s\n' "$admin_pass"
     printf 'WEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)"
     printf 'SCHEME=http\n'
-    printf 'ADDR=:%s\n' "$minirail_port"
+    printf 'ADDR=127.0.0.1:%s\n' "$minirail_port"
     printf 'APP_CPU_LIMIT=1\n'
     printf 'DATA_DIR=%s/data\n' "$work"
     printf 'BUILD_DIR=%s/builds\n' "$work"
