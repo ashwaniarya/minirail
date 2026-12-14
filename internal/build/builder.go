@@ -77,6 +77,8 @@ func NewBuilder(githubToken, registry, registryUser, registryPass, buildDir stri
 	}, nil
 }
 
+const buildTimeout = 30 * time.Minute
+
 // TriggerBuild starts a build for an app at a specific commit.
 func (b *Builder) TriggerBuild(ctx context.Context, app apps.App, sha string) error {
 	buildKey := buildKey(app.Name, sha)
@@ -102,7 +104,7 @@ func (b *Builder) TriggerBuild(ctx context.Context, app apps.App, sha string) er
 	// Build on a background context. The HTTP request must not own this work:
 	// a real clone plus image build often takes longer than any request timeout.
 	go func() {
-		buildCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		buildCtx, cancel := context.WithTimeout(context.Background(), buildTimeout)
 		defer cancel()
 		if err := b.executeBuild(buildCtx, app, sha, record); err != nil {
 			log.Printf("build %s@%s failed: %v", app.Name, shortSHA(sha), err)
