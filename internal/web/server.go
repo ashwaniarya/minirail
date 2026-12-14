@@ -47,7 +47,8 @@ const (
 	maxKnownClients         = 64
 	maxGlobalLoginFailures  = 200
 	maxRememberedDeliveries = 1024
-	deployLockWait          = 10 * time.Minute
+	deployTimeout           = build.BuildTimeout + 2*time.Minute
+	deployLockWait          = deployTimeout
 )
 
 const dashboardCSPFormat = "default-src 'none'; script-src 'nonce-%s'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -738,8 +739,7 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 	}
 	defer unlock()
 
-	// Use background context with generous timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), deployTimeout)
 	defer cancel()
 
 	current, err := s.Store.GetApp(app.Name)

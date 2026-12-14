@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"minirail/internal/apps"
+	"minirail/internal/build"
 	"minirail/internal/caddy"
 	"minirail/internal/docker"
 	"minirail/internal/storage"
@@ -495,6 +496,15 @@ func TestSaveHostsWaitsForTheAppLockAndSkipsMissingAppDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.deployBackgroundWithSHA(app, "0123456789abcdef0123456789abcdef01234567")
+}
+
+func TestDeployTimeoutOutlastsBuildTimeout(t *testing.T) {
+	if deployTimeout <= build.BuildTimeout {
+		t.Fatalf("deployTimeout %s must exceed build.BuildTimeout %s", deployTimeout, build.BuildTimeout)
+	}
+	if deployLockWait < deployTimeout {
+		t.Fatalf("deployLockWait %s must cover a full deploy %s", deployLockWait, deployTimeout)
+	}
 }
 
 func TestLoginThrottleFullTableOnlyScansForTheSlotWinner(t *testing.T) {

@@ -103,7 +103,7 @@ func TestBuildDirsArePrivate(t *testing.T) {
 }
 
 func TestBuildTimeoutFitsSlowBuilds(t *testing.T) {
-	if buildTimeout != 30*time.Minute {
-		t.Fatalf("buildTimeout = %s, want 30m", buildTimeout)
+	if BuildTimeout != 30*time.Minute {
+		t.Fatalf("BuildTimeout = %s, want 30m", BuildTimeout)
 	}
 }
