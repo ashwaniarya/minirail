@@ -7,7 +7,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"minirail/internal/apps"
@@ -26,9 +28,33 @@ const (
 	// DefaultCPULimit is one CPU. 0.1 starves a real app on a small VPS.
 	// APP_CPU_LIMIT overrides it (Docker's --cpus value, for example "0.5" or "2").
 	DefaultCPULimit = "1"
-	defaultMemory   = "512m"
-	pidsLimit       = "512"
+	// DefaultMemoryLimit is the per-app memory cap. APP_MEMORY_LIMIT overrides it ("512m", "1g").
+	DefaultMemoryLimit  = "512m"
+	minMemoryLimitBytes = 64 << 20
+	pidsLimit           = "512"
 )
+
+var memoryLimitPattern = regexp.MustCompile(`^([1-9][0-9]*)([kmgKMG])$`)
+
+// ValidateMemoryLimit accepts an empty value (default) or digits plus k, m or g, at least 64m.
+func ValidateMemoryLimit(limit string) error {
+	if limit == "" {
+		return nil
+	}
+	match := memoryLimitPattern.FindStringSubmatch(limit)
+	if match == nil {
+		return fmt.Errorf("invalid APP_MEMORY_LIMIT %q: use digits plus k, m or g, for example 512m or 1g", limit)
+	}
+	amount, err := strconv.ParseUint(match[1], 10, 32)
+	if err != nil {
+		return fmt.Errorf("invalid APP_MEMORY_LIMIT %q: %w", limit, err)
+	}
+	unitBytes := map[string]uint64{"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[strings.ToLower(match[2])]
+	if amount*unitBytes < minMemoryLimitBytes {
+		return fmt.Errorf("invalid APP_MEMORY_LIMIT %q: minimum is 64m", limit)
+	}
+	return nil
+}
 
 // CLI manages Docker containers using the docker CLI.
 type CLI struct {
@@ -39,6 +65,8 @@ type CLI struct {
 	UsePublishedPorts bool
 	// CPULimit is the Docker --cpus value for each app container.
 	CPULimit string
+	// MemoryLimit is the Docker --memory value for each app container.
+	MemoryLimit string
 }
 
 // NewCLI creates a Docker CLI manager.
@@ -406,12 +434,16 @@ func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env m
 	if cpu == "" {
 		cpu = DefaultCPULimit
 	}
+	memory := c.MemoryLimit
+	if memory == "" {
+		memory = DefaultMemoryLimit
+	}
 	args := []string{
 		"run", "-d",
 		"--name", name,
 		"--network", appNetwork(app.Name),
 		"--restart", "unless-stopped",
-		"--memory", defaultMemory,
+		"--memory", memory,
 		"--cpus", cpu,
 		"--cap-drop=ALL",
 		// Common images chown data dirs and drop to an unprivileged user at start.

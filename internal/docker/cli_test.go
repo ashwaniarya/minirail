@@ -23,6 +23,31 @@ func TestContainerRunArgsCPULimit(t *testing.T) {
 	}
 }
 
+func TestContainerRunArgsMemoryLimit(t *testing.T) {
+	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
+	defaultArgs := (&CLI{}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
+	if got := flagValue(defaultArgs, "--memory"); got != DefaultMemoryLimit {
+		t.Fatalf("default --memory = %q, want %s", got, DefaultMemoryLimit)
+	}
+	custom := (&CLI{MemoryLimit: "1g"}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
+	if got := flagValue(custom, "--memory"); got != "1g" {
+		t.Fatalf("custom --memory = %q", got)
+	}
+}
+
+func TestValidateMemoryLimit(t *testing.T) {
+	for _, valid := range []string{"", "512m", "1g", "64m", "65536k", "2G"} {
+		if err := ValidateMemoryLimit(valid); err != nil {
+			t.Errorf("ValidateMemoryLimit(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{"63m", "0m", "512", "1.5g", "-1g", "512mb", "abc", " 512m", "1t", "65535k"} {
+		if err := ValidateMemoryLimit(invalid); err == nil {
+			t.Errorf("ValidateMemoryLimit(%q) = nil, want error", invalid)
+		}
+	}
+}
+
 func TestContainerRunArgsHardening(t *testing.T) {
 	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
 	env := map[string]string{"API_KEY": "secret123", "PEM": "line1\nline2"}

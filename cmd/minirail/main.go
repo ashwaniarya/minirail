@@ -53,6 +53,10 @@ func run() error {
 		return err
 	}
 	dockerCLI.CPULimit = os.Getenv("APP_CPU_LIMIT")
+	dockerCLI.MemoryLimit = os.Getenv("APP_MEMORY_LIMIT")
+	if err := docker.ValidateMemoryLimit(dockerCLI.MemoryLimit); err != nil {
+		return err
+	}
 
 	// Initialize Caddy client
 	caddyClient := caddy.NewClient(config.CaddyAdminURL)

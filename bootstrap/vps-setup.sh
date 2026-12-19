@@ -42,6 +42,7 @@ MINIRAIL_USER="${MINIRAIL_USER:-minirail}"
 MINIRAIL_FIREWALL="${MINIRAIL_FIREWALL:-iptables}"
 SSH_PORT="${SSH_PORT:-22}"
 APP_CPU_LIMIT="${APP_CPU_LIMIT:-1}"
+APP_MEMORY_LIMIT="${APP_MEMORY_LIMIT:-512m}"
 MINIRAIL_ENV_FILE="${MINIRAIL_ENV_FILE:-/opt/minirail/.env}"
 MINIRAIL_PASSWORD_FILE="${MINIRAIL_PASSWORD_FILE:-/opt/minirail/postgres-password.txt}"
 MINIRAIL_PLATFORM_DIR="${MINIRAIL_PLATFORM_DIR:-/opt/minirail/platform}"
@@ -412,6 +413,7 @@ write_env() {
             "MINIRAIL_NET_IP_RANGE=${MINIRAIL_NET_IP_RANGE}" \
             "CADDY_ADMIN_URL=http://${CADDY_ADMIN_IP}:2019" \
             "APP_CPU_LIMIT=${APP_CPU_LIMIT}" \
+            "APP_MEMORY_LIMIT=${APP_MEMORY_LIMIT}" \
             "ADDR=${addr_host}:${MINIRAIL_PORT}" \
             "MINIRAIL_PORT=${MINIRAIL_PORT}"
         echo "Keeping secrets already in ${MINIRAIL_ENV_FILE}"
@@ -433,6 +435,7 @@ BUILD_DIR=/var/lib/minirail/builds
 SCHEME=https
 ADDR=:${MINIRAIL_PORT}
 APP_CPU_LIMIT=${APP_CPU_LIMIT}
+APP_MEMORY_LIMIT=${APP_MEMORY_LIMIT}
 POSTGRES_PORT=${POSTGRES_HOST_PORT}
 PG_PASSWORD_FILE=${MINIRAIL_PASSWORD_FILE}
 PG_ADMIN_URL=postgresql://postgres:${password}@127.0.0.1:${POSTGRES_HOST_PORT}/postgres

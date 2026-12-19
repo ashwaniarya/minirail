@@ -283,7 +283,7 @@ Honest list of what is not yet implemented or has constraints:
 **Current Design Constraints:**
 - **Single host**: All containers run on one VPS (vertical scaling only)
 - **Docker networking**: Containers use minirail bridge network with stable names, Caddy routes to container:port automatically. For VMs with broken bridge networking, set `USE_PUBLISHED_PORTS=true` to fall back to published ports via host.docker.internal
-- **Resource limits**: 512 MB memory per app. CPU defaults to 1 and is `APP_CPU_LIMIT` (Docker `--cpus`, for example `0.5` or `2`)
+- **Resource limits**: Memory defaults to 512m and is `APP_MEMORY_LIMIT` (Docker `--memory`, for example `1g`, minimum `64m`). CPU defaults to 1 and is `APP_CPU_LIMIT` (Docker `--cpus`, for example `0.5` or `2`)
 - **No secrets management**: Environment variables stored in plain JSON files
 - **Basic auth only**: One admin password for entire dashboard (no user accounts)
 
