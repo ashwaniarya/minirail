@@ -2,6 +2,11 @@ package build
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,4 +51,45 @@ func TestCloneDelayHonorsDurationAndCancel(t *testing.T) {
 			t.Fatal("expected an error when the delay is cancelled")
 		}
 	})
+}
+
+func TestGitAuthEnvKeepsTokenOutOfConfig(t *testing.T) {
+	env := gitAuthEnv("s3cret")
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GIT_CONFIG_VALUE_") && strings.Contains(entry, "s3cret") {
+			t.Fatalf("token embedded in credential helper: %q", entry)
+		}
+	}
+	if !slices.Contains(env, "MINIRAIL_GIT_TOKEN=s3cret") {
+		t.Fatal("token should travel in the environment")
+	}
+}
+
+func TestCloneRepoLeavesNoTokenAndNoGitDir(t *testing.T) {
+	source := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"},
+	} {
+		if output, err := exec.Command("git", append([]string{"-C", source}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+	}
+	sha, err := exec.Command("git", "-C", source, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	builder, err := NewBuilder("s3cret", "", "", "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	app := apps.App{Name: "x", Repo: source, Branch: "main"}
+	if err := builder.cloneRepo(context.Background(), app, strings.TrimSpace(string(sha)), workDir); err != nil {
+		t.Fatalf("cloneRepo: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "repo", ".git")); !os.IsNotExist(err) {
+		t.Errorf(".git must not stay in the build context: %v", err)
+	}
 }

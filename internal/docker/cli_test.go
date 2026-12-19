@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -12,13 +13,115 @@ import (
 
 func TestContainerRunArgsCPULimit(t *testing.T) {
 	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
-	defaultArgs := (&CLI{}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil)
+	defaultArgs := (&CLI{}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
 	if got := flagValue(defaultArgs, "--cpus"); got != DefaultCPULimit {
 		t.Fatalf("default --cpus = %q, want %s", got, DefaultCPULimit)
 	}
-	custom := (&CLI{CPULimit: "1.5"}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil)
+	custom := (&CLI{CPULimit: "1.5"}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
 	if got := flagValue(custom, "--cpus"); got != "1.5" {
 		t.Fatalf("custom --cpus = %q", got)
+	}
+}
+
+func TestContainerRunArgsMemoryLimit(t *testing.T) {
+	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
+	defaultArgs := (&CLI{}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
+	if got := flagValue(defaultArgs, "--memory"); got != DefaultMemoryLimit {
+		t.Fatalf("default --memory = %q, want %s", got, DefaultMemoryLimit)
+	}
+	custom := (&CLI{MemoryLimit: "1g"}).containerRunArgs(app, "minirail/myapp:abc", "abc", nil, "")
+	if got := flagValue(custom, "--memory"); got != "1g" {
+		t.Fatalf("custom --memory = %q", got)
+	}
+}
+
+func TestValidateMemoryLimit(t *testing.T) {
+	for _, valid := range []string{"", "512m", "1g", "64m", "65536k", "2G"} {
+		if err := ValidateMemoryLimit(valid); err != nil {
+			t.Errorf("ValidateMemoryLimit(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{"63m", "0m", "512", "1.5g", "-1g", "512mb", "abc", " 512m", "1t", "65535k"} {
+		if err := ValidateMemoryLimit(invalid); err == nil {
+			t.Errorf("ValidateMemoryLimit(%q) = nil, want error", invalid)
+		}
+	}
+}
+
+func TestContainerRunArgsHardening(t *testing.T) {
+	app := apps.App{Name: "myapp", Type: apps.Web, Port: 8080}
+	env := map[string]string{"API_KEY": "secret123", "PEM": "line1\nline2"}
+	args := (&CLI{UsePublishedPorts: true}).containerRunArgs(app, "minirail/myapp:abc", "abc", env, "/tmp/myapp.env")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--cap-drop=ALL",
+		"--cap-add=NET_BIND_SERVICE",
+		"--cap-add=CHOWN",
+		"--cap-add=SETUID",
+		"--cap-add=SETGID",
+		"--cap-add=DAC_OVERRIDE",
+		"--cap-add=FOWNER",
+		"--security-opt no-new-privileges",
+		"--pids-limit 512",
+		"--log-opt max-size=10m",
+		"--log-opt max-file=3",
+		"--network minirail-net-myapp",
+		"--env-file /tmp/myapp.env",
+		"-e PEM",
+		"-p 127.0.0.1::8080",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("args missing %q: %s", want, joined)
+		}
+	}
+	for _, leaked := range []string{"secret123", "line1", "0.0.0.0"} {
+		if strings.Contains(joined, leaked) {
+			t.Errorf("args contain %q: %s", leaked, joined)
+		}
+	}
+	if args[len(args)-1] != "minirail/myapp:abc" {
+		t.Errorf("image must be last, got %q", args[len(args)-1])
+	}
+}
+
+func TestWriteEnvFile(t *testing.T) {
+	path, err := writeEnvFile(map[string]string{"API_KEY": "secret123", "PEM": "line1\nline2"})
+	if err != nil {
+		t.Fatalf("writeEnvFile: %v", err)
+	}
+	defer os.Remove(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Errorf("env file mode = %o, want 600", mode)
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != "API_KEY=secret123\n" {
+		t.Errorf("env file = %q", data)
+	}
+}
+
+func TestPickPlatformContainer(t *testing.T) {
+	listing := "minirail-evil-web\ttrue\nminirail-caddy-local\t"
+	if got := pickPlatformContainer(listing); got != "minirail-caddy-local" {
+		t.Errorf("pickPlatformContainer = %q", got)
+	}
+	if got := pickPlatformContainer(""); got != "" {
+		t.Errorf("empty listing = %q", got)
+	}
+}
+
+func TestHasPlatformDatabase(t *testing.T) {
+	if !hasPlatformDatabase(map[string]string{"DATABASE_URL": "postgres://app_x:pw@postgres:5432/app_x"}) {
+		t.Error("platform DATABASE_URL should need postgres")
+	}
+	if hasPlatformDatabase(map[string]string{"DATABASE_URL": "postgres://u:pw@db.example.com:5432/x"}) {
+		t.Error("external DATABASE_URL must not need postgres")
+	}
+	if hasPlatformDatabase(nil) {
+		t.Error("no env must not need postgres")
 	}
 }
 
@@ -203,5 +306,70 @@ func TestRemoveContainerIdempotent(t *testing.T) {
 	// This may or may not error depending on docker version, both are acceptable
 	if err != nil {
 		t.Logf("RemoveContainer for non-existent container: %v (acceptable)", err)
+	}
+}
+
+func TestMultilineEnvCannotSteerDockerClient(t *testing.T) {
+	for _, key := range []string{"DOCKER_HOST", "DOCKER_CONFIG", "PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "TMPDIR"} {
+		if !reservedClientEnvKey(key) {
+			t.Errorf("%s must be reserved", key)
+		}
+	}
+	for _, key := range []string{"PEM", "PRIVATE_KEY", "API_KEY"} {
+		if reservedClientEnvKey(key) {
+			t.Errorf("%s must not be reserved", key)
+		}
+	}
+	if _, err := (&CLI{}).CreateContainer(context.Background(), apps.App{Name: "x", Type: apps.Web}, "img", "sha",
+		map[string]string{"DOCKER_HOST": "tcp://evil:1\nx"}); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("CreateContainer err = %v, want reserved-name refusal", err)
+	}
+}
+
+func TestStaleImageRefsKeepsCurrentAndPrevious(t *testing.T) {
+	listing := "minirail/shop:cccc\nminirail/shop:bbbb\nminirail/shop:aaaa\nminirail/shop-two:dddd\nminirail/shop:<none>"
+	stale := staleImageRefs(listing, "minirail/shop", "cccc", "bbbb")
+	if len(stale) != 1 || stale[0] != "minirail/shop:aaaa" {
+		t.Fatalf("stale = %v, want [minirail/shop:aaaa]", stale)
+	}
+}
+
+func recordDocker(t *testing.T, failCreate bool) *[]string {
+	t.Helper()
+	var calls []string
+	original := dockerExec
+	t.Cleanup(func() { dockerExec = original })
+	dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+		if args[0] == "create" && failCreate {
+			return []byte("no such image"), errors.New("exit 1")
+		}
+		if args[0] == "network" && args[1] == "inspect" {
+			return nil, nil
+		}
+		if args[0] == "create" || args[0] == "rm" || args[0] == "rename" || args[0] == "start" {
+			calls = append(calls, args[0])
+		}
+		return []byte("newid\n"), nil
+	}
+	return &calls
+}
+
+func TestCreateContainerKeepsOldUntilNewIsCreated(t *testing.T) {
+	app := apps.App{Name: "shop", Type: apps.Web, Port: 8080}
+
+	calls := recordDocker(t, true)
+	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err == nil {
+		t.Fatal("want create failure")
+	}
+	if got := strings.Join(*calls, " "); got != "rm rm" {
+		t.Fatalf("failed create must clean the pending container and keep the live one, got %s", got)
+	}
+
+	calls = recordDocker(t, false)
+	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(*calls, " "); got != "rm create rm rename start" {
+		t.Fatalf("order = %s", got)
 	}
 }

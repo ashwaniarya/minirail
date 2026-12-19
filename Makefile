@@ -1,4 +1,4 @@
-TF_IMAGE := hashicorp/terraform:1.16.4
+TF_IMAGE := hashicorp/terraform:1.16.4@sha256:985cdc6c1d9b0a65b83377f666efd2f740b47f02ac55be1ced3d18f7d3b0e829
 IMAGE_TAG ?= $(shell git rev-parse --short=12 HEAD)
 
 tf = docker run --rm -i -v "$(CURDIR)":/work -w /work/infra/$(1) -e DIGITALOCEAN_TOKEN -e TF_VAR_domain -e TF_VAR_github_token $(TF_IMAGE)

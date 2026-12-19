@@ -109,15 +109,21 @@ fi
 
 # ADDR is not a second knob. An older .env.local may only have ADDR.
 if [ -z "${MINIRAIL_PORT:-}" ] && [ -n "${ADDR:-}" ]; then
-    MINIRAIL_PORT="${ADDR#:}"
+    MINIRAIL_PORT="${ADDR##*:}"
 fi
 
 MINIRAIL_PORT="${MINIRAIL_PORT:-$default_minirail_port}"
+[[ "$MINIRAIL_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "invalid MINIRAIL_PORT: $MINIRAIL_PORT" >&2; exit 1; }
 POSTGRES_PORT="${POSTGRES_PORT:-$default_postgres_port}"
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-$default_caddy_http_port}"
 CADDY_ADMIN_PORT="${CADDY_ADMIN_PORT:-$default_caddy_admin_port}"
-ADDR=":${MINIRAIL_PORT}"
-PG_ADMIN_URL="${PG_ADMIN_URL:-postgresql://postgres:minirail_dev_password@localhost:${POSTGRES_PORT}/postgres}"
+# shortcut: Linux binds all interfaces so Caddy can reach host-gateway, restrict with a firewall or bind the docker0 IP when this leaves dev.
+if [ "$(uname)" = "Darwin" ]; then console_bind_host=127.0.0.1; else console_bind_host=; fi
+ADDR="${console_bind_host}:${MINIRAIL_PORT}"
+if [ -z "${POSTGRES_PASSWORD:-}" ]; then
+    POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+fi
+PG_ADMIN_URL="${PG_ADMIN_URL:-postgresql://postgres:${POSTGRES_PASSWORD}@localhost:${POSTGRES_PORT}/postgres}"
 # Keep the database URL on the same host port as POSTGRES_PORT.
 case "$PG_ADMIN_URL" in
     *"@localhost:"*)
@@ -126,15 +132,16 @@ case "$PG_ADMIN_URL" in
 esac
 CADDY_ADMIN_URL="http://localhost:${CADDY_ADMIN_PORT}"
 
-export MINIRAIL_PORT POSTGRES_PORT CADDY_HTTP_PORT CADDY_ADMIN_PORT
+export POSTGRES_PASSWORD MINIRAIL_PORT POSTGRES_PORT CADDY_HTTP_PORT CADDY_ADMIN_PORT
 export ADDR PG_ADMIN_URL CADDY_ADMIN_URL
 
 if [ ! -f .env.local ]; then
     echo "📝 Creating .env.local..."
+    (umask 077; : > .env.local)
     cat > .env.local <<EOF
 DOMAIN=localhost
-ADMIN_PASSWORD=admin
-WEBHOOK_SECRET=local-webhook-secret
+ADMIN_PASSWORD=$(openssl rand -hex 12)
+WEBHOOK_SECRET=$(openssl rand -hex 32)
 GITHUB_TOKEN=
 REGISTRY=localhost:5000
 DATA_DIR=./data-local
@@ -147,10 +154,12 @@ upsert_env .env.local \
     "MINIRAIL_PORT=${MINIRAIL_PORT}" \
     "ADDR=${ADDR}" \
     "POSTGRES_PORT=${POSTGRES_PORT}" \
+    "POSTGRES_PASSWORD=${POSTGRES_PASSWORD}" \
     "PG_ADMIN_URL=${PG_ADMIN_URL}" \
     "CADDY_HTTP_PORT=${CADDY_HTTP_PORT}" \
     "CADDY_ADMIN_PORT=${CADDY_ADMIN_PORT}" \
     "CADDY_ADMIN_URL=${CADDY_ADMIN_URL}"
+chmod 600 .env.local
 
 echo "🔌 Checking host ports..."
 require_free_port "$MINIRAIL_PORT" MINIRAIL_PORT
@@ -188,7 +197,7 @@ echo ""
 echo "📍 Access points:"
 echo "   Dashboard: http://console.localhost"
 echo "   Username: admin"
-echo "   Password: admin (local dev only)"
+echo "   Password: ADMIN_PASSWORD in .env.local"
 echo ""
 echo "   Apps will be at: http://<app-name>.localhost"
 echo ""
@@ -202,7 +211,7 @@ set -a
 # shellcheck disable=SC1091
 source .env.local
 set +a
-ADDR=":${MINIRAIL_PORT}"
+ADDR="${console_bind_host}:${MINIRAIL_PORT}"
 export ADDR MINIRAIL_PORT
 if [ -n "$clone_delay" ]; then
     export MINIRAIL_CLONE_DELAY="$clone_delay"

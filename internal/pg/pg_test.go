@@ -18,16 +18,17 @@ func TestRoleName(t *testing.T) {
 func TestStatementsCreateThenRotate(t *testing.T) {
 	fresh := statements("app_hello", "SECRET", false, false)
 	want := []string{
-		`CREATE ROLE "app_hello" LOGIN PASSWORD 'SECRET'`,
+		`CREATE ROLE "app_hello" LOGIN CONNECTION LIMIT 10 PASSWORD 'SECRET'`,
 		`GRANT "app_hello" TO CURRENT_USER`,
 		`CREATE DATABASE "app_hello" OWNER "app_hello"`,
 		`REVOKE CONNECT ON DATABASE "app_hello" FROM PUBLIC`,
+		`REVOKE CONNECT ON DATABASE postgres FROM PUBLIC`,
 	}
 	if !slices.Equal(fresh, want) {
 		t.Fatalf("fresh = %q", fresh)
 	}
 	again := statements("app_hello", "NEW", true, true)
-	if again[0] != `ALTER ROLE "app_hello" WITH LOGIN PASSWORD 'NEW'` || slices.Contains(again, want[2]) {
+	if again[0] != `ALTER ROLE "app_hello" WITH LOGIN CONNECTION LIMIT 10 PASSWORD 'NEW'` || slices.Contains(again, want[2]) {
 		t.Fatalf("re-attach = %q", again)
 	}
 }

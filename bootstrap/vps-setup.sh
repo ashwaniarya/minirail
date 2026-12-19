@@ -12,21 +12,43 @@
 # Oracle Ubuntu images should keep that default. ufw can stop those VMs
 # from booting. MINIRAIL_FIREWALL=ufw is the explicit alternative.
 # MINIRAIL_FIREWALL=none leaves the host firewall alone (cloud firewall).
+#
+# GO_SHA256 defaults to the published sha256 of go${GO_VERSION}.linux-<arch>
+# .tar.gz (amd64 and arm64, from https://go.dev/dl/). Override it when you
+# change GO_VERSION. The script fails before installing Go on a mismatch.
+# SSH hardening (no root login, no passwords) only runs when the sudo
+# invoking user has an authorized_keys file, so it cannot lock you out.
+# Backup settings live in /etc/minirail/backup.env (root-owned, 0600, read
+# by systemd, not writable by the minirail user): BACKUP_AGE_RECIPIENT
+# encrypts archives with age; BACKUP_SYNC_COMMAND copies them off-box and
+# is refused unless BACKUP_AGE_RECIPIENT is set.
 
 set -euo pipefail
 
 GO_VERSION=1.26.0
 CADDY_ADMIN_IP="${CADDY_ADMIN_IP:-172.30.255.2}"
 CADDY_ADMIN_SUBNET="${CADDY_ADMIN_SUBNET:-172.30.255.0/29}"
-MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+CADDY_NET_IP="${CADDY_NET_IP:-172.30.254.2}"
+MINIRAIL_NET_SUBNET="${MINIRAIL_NET_SUBNET:-172.30.254.0/24}"
+MINIRAIL_NET_IP_RANGE="${MINIRAIL_NET_IP_RANGE:-172.30.254.128/25}"
+MINIRAIL_FIREWALL_BIN="${MINIRAIL_FIREWALL_BIN:-/usr/local/sbin/minirail-firewall}"
+MINIRAIL_FIREWALL_ENV="${MINIRAIL_FIREWALL_ENV:-/etc/minirail/firewall.env}"
+MINIRAIL_FIREWALL_UNIT="${MINIRAIL_FIREWALL_UNIT:-/etc/systemd/system/minirail-firewall.service}"
+DOCKER_DROPIN_DIR="${DOCKER_DROPIN_DIR:-/etc/systemd/system/docker.service.d}"
+SSH_SOCKET_DROPIN_DIR="${SSH_SOCKET_DROPIN_DIR:-/etc/systemd/system/ssh.socket.d}"
+MINIRAIL_PORT="${MINIRAIL_PORT:-}"
 POSTGRES_HOST_PORT="${POSTGRES_PORT:-5432}"
 MINIRAIL_USER="${MINIRAIL_USER:-minirail}"
 MINIRAIL_FIREWALL="${MINIRAIL_FIREWALL:-iptables}"
 SSH_PORT="${SSH_PORT:-22}"
 APP_CPU_LIMIT="${APP_CPU_LIMIT:-1}"
+APP_MEMORY_LIMIT="${APP_MEMORY_LIMIT:-512m}"
+APP_HSTS="${APP_HSTS:-on}"
 MINIRAIL_ENV_FILE="${MINIRAIL_ENV_FILE:-/opt/minirail/.env}"
 MINIRAIL_PASSWORD_FILE="${MINIRAIL_PASSWORD_FILE:-/opt/minirail/postgres-password.txt}"
 MINIRAIL_PLATFORM_DIR="${MINIRAIL_PLATFORM_DIR:-/opt/minirail/platform}"
+MINIRAIL_BACKUP_CONFIG="${MINIRAIL_BACKUP_CONFIG:-/etc/minirail/backup.env}"
+DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -41,6 +63,9 @@ main() {
     install_docker
     ensure_user
     setup_firewall
+    harden_ssh
+    configure_fail2ban
+    enable_unattended_upgrades
     install_go
     prepare_dirs
     ensure_hosts_alias /etc/hosts postgres
@@ -50,6 +75,7 @@ main() {
     install_binary
     compose_up
     install_systemd
+    install_backup_timer
     echo "Bootstrap finished."
     echo "Secrets are only in ${MINIRAIL_ENV_FILE} and ${MINIRAIL_PASSWORD_FILE}."
     echo "Dashboard: https://console.${DOMAIN}"
@@ -68,6 +94,41 @@ require_args() {
     ACME_EMAIL="${2:-}"
     if [[ -z "$DOMAIN" || -z "$ACME_EMAIL" ]]; then
         echo "Usage: sudo ./bootstrap/vps-setup.sh <domain> <acme-email>"
+        exit 1
+    fi
+    validate_inputs
+}
+
+resolve_console_port() {
+    [[ -z "$MINIRAIL_PORT" ]] || return 0
+    if [[ -f "$MINIRAIL_ENV_FILE" ]]; then
+        MINIRAIL_PORT="$(sed -n 's/^MINIRAIL_PORT=//p' "$MINIRAIL_ENV_FILE" | tail -n 1)"
+        [[ -n "$MINIRAIL_PORT" ]] || MINIRAIL_PORT="$(sed -n 's/^ADDR=.*://p' "$MINIRAIL_ENV_FILE" | tail -n 1)"
+    fi
+    MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+}
+
+validate_inputs() {
+    resolve_console_port
+    local label_pattern='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+    if ! [[ "$DOMAIN" =~ ^${label_pattern}(\.${label_pattern})+$ ]]; then
+        echo "DOMAIN must be a hostname such as apps.example.com."
+        exit 1
+    fi
+    if ! [[ "$ACME_EMAIL" =~ ^[A-Za-z0-9._+-]+@${label_pattern}(\.${label_pattern})+$ ]]; then
+        echo "ACME_EMAIL must look like name@example.com."
+        exit 1
+    fi
+    if ! [[ "$SSH_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
+        echo "SSH_PORT must be a number from 1 to 65535."
+        exit 1
+    fi
+    if ! [[ "$MINIRAIL_PORT" =~ ^[1-9][0-9]{3,4}$ ]] || (( MINIRAIL_PORT < 1024 || MINIRAIL_PORT > 65535 )); then
+        echo "MINIRAIL_PORT must be a number from 1024 to 65535."
+        exit 1
+    fi
+    if [[ "$MINIRAIL_PORT" == "$SSH_PORT" ]]; then
+        echo "MINIRAIL_PORT must differ from SSH_PORT."
         exit 1
     fi
 }
@@ -106,7 +167,7 @@ update_system() {
     fi
     apt-get update
     apt-get upgrade -y
-    apt-get install -y ca-certificates curl gnupg git jq openssl python3 fail2ban
+    apt-get install -y ca-certificates curl gnupg git jq openssl python3 fail2ban unattended-upgrades age
 }
 
 # install_docker runs before ensure_user. useradd -G docker fails when the
@@ -114,8 +175,19 @@ update_system() {
 install_docker() {
     if ! command -v docker >/dev/null 2>&1; then
         install -m 0755 -d /etc/apt/keyrings
-        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-        chmod a+r /etc/apt/keyrings/docker.asc
+        local key_file key_listing primary_key_count actual_fingerprint
+        key_file="$(mktemp)"
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o "$key_file"
+        key_listing="$(gpg --show-keys --with-colons "$key_file")"
+        primary_key_count="$(awk -F: '/^pub:/ {count++} END {print count+0}' <<<"$key_listing")"
+        actual_fingerprint="$(awk -F: '/^fpr:/ {print $10; exit}' <<<"$key_listing")"
+        if [[ "$primary_key_count" -ne 1 || "$actual_fingerprint" != "$DOCKER_KEY_FINGERPRINT" ]]; then
+            rm -f "$key_file"
+            echo "Docker apt key must be exactly one primary key ${DOCKER_KEY_FINGERPRINT}; got ${primary_key_count} key(s), first ${actual_fingerprint:-none}."
+            exit 1
+        fi
+        install -m 0644 "$key_file" /etc/apt/keyrings/docker.asc
+        rm -f "$key_file"
         echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
             > /etc/apt/sources.list.d/docker.list
         apt-get update
@@ -143,49 +215,113 @@ setup_firewall() {
     case "$MINIRAIL_FIREWALL" in
         iptables)
             echo "Opening ports with iptables. ufw is not used."
-            apt-get install -y iptables-persistent
-            apply_iptables_rules
-            netfilter-persistent save
             ;;
         ufw)
             echo "ufw requested. Skip this on Oracle Ubuntu images."
             apply_ufw_rules
             ;;
         none)
-            echo "Host firewall unchanged."
+            echo "Host INPUT rules unchanged. Only the metadata block for containers is applied."
+            echo "You must block console port ${MINIRAIL_PORT} yourself on the host, for containers too."
             ;;
         *)
             echo "MINIRAIL_FIREWALL must be iptables, ufw, or none"
             return 1
             ;;
     esac
+    install_firewall_service
 }
 
-# apply_iptables_rules inserts ACCEPTs at the top of INPUT so they win
-# against a later REJECT. Re-running does not duplicate rules.
-apply_iptables_rules() {
-    allow_port tcp "$SSH_PORT"
-    allow_port tcp 80
-    allow_port tcp 443
-    allow_port udp 443
-    allow_docker_to_port "$MINIRAIL_PORT"
+# The rules live in a root-owned script that a systemd unit re-runs after
+# every Docker start. Nothing here edits /etc/iptables/rules.v4, so the
+# distro's own chains are left alone.
+install_firewall_service() {
+    resolve_console_port
+    install -d -m 0755 "$(dirname "$MINIRAIL_FIREWALL_ENV")"
+    install -m 0755 "$SCRIPT_DIR/minirail-firewall.sh" "$MINIRAIL_FIREWALL_BIN"
+    printf 'MINIRAIL_FIREWALL=%s\nMINIRAIL_PORT=%s\nCADDY_NET_IP=%s\nSSH_PORT=%s\n' \
+        "$MINIRAIL_FIREWALL" "$MINIRAIL_PORT" "$CADDY_NET_IP" "$SSH_PORT" > "$MINIRAIL_FIREWALL_ENV"
+    chmod 644 "$MINIRAIL_FIREWALL_ENV"
+    cat > "$MINIRAIL_FIREWALL_UNIT" <<EOF
+[Unit]
+Description=minirail host firewall rules
+Before=docker.service fail2ban.service
+After=netfilter-persistent.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+EnvironmentFile=${MINIRAIL_FIREWALL_ENV}
+ExecStart=${MINIRAIL_FIREWALL_BIN}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$MINIRAIL_FIREWALL_UNIT"
+    install -d -m 0755 "$DOCKER_DROPIN_DIR"
+    printf '[Service]\nEnvironmentFile=%s\nExecStartPre=%s\n' \
+        "$MINIRAIL_FIREWALL_ENV" "$MINIRAIL_FIREWALL_BIN" > "$DOCKER_DROPIN_DIR/minirail-firewall.conf"
+    chmod 644 "$DOCKER_DROPIN_DIR/minirail-firewall.conf"
+    systemctl daemon-reload
+    systemctl enable minirail-firewall
+    systemctl restart minirail-firewall
 }
 
-allow_port() {
-    local proto="$1"
-    local port="$2"
-    if iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+# Under socket activation (Ubuntu 24.04) sshd ignores its Port line, so the
+# socket must listen on the new port too.
+set_ssh_socket_port() {
+    [[ "$SSH_PORT" != "22" ]] || return 0
+    systemctl is-active --quiet ssh.socket || return 0
+    mkdir -p "$SSH_SOCKET_DROPIN_DIR"
+    printf '[Socket]\nListenStream=\nListenStream=%s\n' "$SSH_PORT" > "$SSH_SOCKET_DROPIN_DIR/minirail.conf"
+    systemctl daemon-reload
+    systemctl restart ssh.socket
+}
+
+harden_ssh() {
+    local operator="${SUDO_USER:-}"
+    local keys_file
+    if [[ -z "$operator" || "$operator" == "root" ]]; then
+        echo "Skipping SSH hardening: run with sudo from a non-root user."
         return 0
     fi
-    iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
-}
-
-allow_docker_to_port() {
-    local port="$1"
-    if iptables -C INPUT -s 172.16.0.0/12 -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
+    keys_file="$(getent passwd "$operator" | cut -d: -f6)/.ssh/authorized_keys"
+    if [[ ! -s "$keys_file" ]]; then
+        echo "Skipping SSH hardening: ${keys_file} is missing or empty."
         return 0
     fi
-    iptables -I INPUT 1 -s 172.16.0.0/12 -p tcp --dport "$port" -j ACCEPT
+    printf 'Port %s\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' "$SSH_PORT" \
+        > /etc/ssh/sshd_config.d/00-minirail.conf
+    if sshd -t && set_ssh_socket_port; then
+        systemctl reload ssh
+    else
+        rm -f /etc/ssh/sshd_config.d/00-minirail.conf
+        echo "sshd rejected the hardening drop-in; removed it."
+        return 1
+    fi
+}
+
+configure_fail2ban() {
+    cat > /etc/fail2ban/jail.local <<EOF
+[sshd]
+enabled = true
+port = ${SSH_PORT}
+backend = systemd
+maxretry = 5
+findtime = 10m
+bantime = 1h
+EOF
+    systemctl enable fail2ban
+    systemctl restart fail2ban
+}
+
+enable_unattended_upgrades() {
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' \
+        > /etc/apt/apt.conf.d/20auto-upgrades
+    systemctl enable --now unattended-upgrades
 }
 
 apply_ufw_rules() {
@@ -195,6 +331,8 @@ apply_ufw_rules() {
     ufw allow "${SSH_PORT}/tcp"
     ufw allow 80/tcp
     ufw allow 443/tcp
+    ufw allow 443/udp
+    ufw allow from "$CADDY_NET_IP" to any port "$MINIRAIL_PORT" proto tcp
     ufw --force enable
 }
 
@@ -202,11 +340,26 @@ install_go() {
     if [[ -x /usr/local/go/bin/go ]] && /usr/local/go/bin/go version | grep -q "go${GO_VERSION} "; then
         return 0
     fi
-    local tarball="/tmp/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
+    case "$GO_ARCH" in
+        amd64) GO_SHA256="${GO_SHA256:-aac1b08a0fb0c4e0a7c1555beb7b59180b05dfc5a3d62e40e9de90cd42f88235}" ;;
+        arm64) GO_SHA256="${GO_SHA256:-bd03b743eb6eb4193ea3c3fd3956546bf0e3ca5b7076c8226334afe6b75704cd}" ;;
+    esac
+    if [[ -z "${GO_SHA256:-}" ]]; then
+        echo "Set GO_SHA256 to the sha256 of go${GO_VERSION}.linux-${GO_ARCH}.tar.gz (https://go.dev/dl/)."
+        exit 1
+    fi
+    local download_dir tarball
+    download_dir="$(mktemp -d)"
+    tarball="${download_dir}/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz"
     curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" -o "$tarball"
+    if ! echo "${GO_SHA256}  ${tarball}" | sha256sum -c - >/dev/null; then
+        rm -rf "$download_dir"
+        echo "Go tarball sha256 does not match GO_SHA256."
+        exit 1
+    fi
     rm -rf /usr/local/go
     tar -C /usr/local -xzf "$tarball"
-    rm -f "$tarball"
+    rm -rf "$download_dir"
 }
 
 prepare_dirs() {
@@ -248,13 +401,23 @@ write_env() {
     local password
     password="$(cat "$MINIRAIL_PASSWORD_FILE")"
     if [[ -f "$MINIRAIL_ENV_FILE" ]]; then
+        local addr_host
+        addr_host="$(sed -n 's/^ADDR=\(.*\):[0-9]*$/\1/p' "$MINIRAIL_ENV_FILE" | tail -n 1)"
         upsert_env_keys "$MINIRAIL_ENV_FILE" \
             "DOMAIN=${DOMAIN}" \
             "ACME_EMAIL=${ACME_EMAIL}" \
             "CADDY_ADMIN_IP=${CADDY_ADMIN_IP}" \
             "CADDY_ADMIN_SUBNET=${CADDY_ADMIN_SUBNET}" \
+            "CADDY_NET_IP=${CADDY_NET_IP}" \
+            "TRUSTED_PROXIES=${CADDY_NET_IP}" \
+            "MINIRAIL_NET_SUBNET=${MINIRAIL_NET_SUBNET}" \
+            "MINIRAIL_NET_IP_RANGE=${MINIRAIL_NET_IP_RANGE}" \
             "CADDY_ADMIN_URL=http://${CADDY_ADMIN_IP}:2019" \
-            "APP_CPU_LIMIT=${APP_CPU_LIMIT}"
+            "APP_CPU_LIMIT=${APP_CPU_LIMIT}" \
+            "APP_MEMORY_LIMIT=${APP_MEMORY_LIMIT}" \
+            "APP_HSTS=${APP_HSTS}" \
+            "ADDR=${addr_host}:${MINIRAIL_PORT}" \
+            "MINIRAIL_PORT=${MINIRAIL_PORT}"
         echo "Keeping secrets already in ${MINIRAIL_ENV_FILE}"
         return 0
     fi
@@ -274,11 +437,17 @@ BUILD_DIR=/var/lib/minirail/builds
 SCHEME=https
 ADDR=:${MINIRAIL_PORT}
 APP_CPU_LIMIT=${APP_CPU_LIMIT}
+APP_MEMORY_LIMIT=${APP_MEMORY_LIMIT}
+APP_HSTS=${APP_HSTS}
 POSTGRES_PORT=${POSTGRES_HOST_PORT}
 PG_PASSWORD_FILE=${MINIRAIL_PASSWORD_FILE}
 PG_ADMIN_URL=postgresql://postgres:${password}@127.0.0.1:${POSTGRES_HOST_PORT}/postgres
 CADDY_ADMIN_IP=${CADDY_ADMIN_IP}
 CADDY_ADMIN_SUBNET=${CADDY_ADMIN_SUBNET}
+CADDY_NET_IP=${CADDY_NET_IP}
+TRUSTED_PROXIES=${CADDY_NET_IP}
+MINIRAIL_NET_SUBNET=${MINIRAIL_NET_SUBNET}
+MINIRAIL_NET_IP_RANGE=${MINIRAIL_NET_IP_RANGE}
 CADDY_ADMIN_URL=http://${CADDY_ADMIN_IP}:2019
 MINIRAIL_PORT=${MINIRAIL_PORT}
 DOCKER_CONFIG=/var/lib/minirail/docker
@@ -321,9 +490,11 @@ PY
 }
 
 install_platform_files() {
-    cp "$SCRIPT_DIR/platform.compose.yml" "$MINIRAIL_PLATFORM_DIR/platform.compose.yml"
-    cp "$SCRIPT_DIR/Caddyfile" "$MINIRAIL_PLATFORM_DIR/Caddyfile"
-    cp "$SCRIPT_DIR/Caddyfile.http" "$MINIRAIL_PLATFORM_DIR/Caddyfile.http"
+    local file
+    install -d -m 0755 "$MINIRAIL_PLATFORM_DIR"
+    for file in platform.compose.yml Caddyfile Caddyfile.http; do
+        install -m 0644 "$SCRIPT_DIR/$file" "$MINIRAIL_PLATFORM_DIR/$file"
+    done
     chown -R "$MINIRAIL_USER:$MINIRAIL_USER" "$MINIRAIL_PLATFORM_DIR"
 }
 
@@ -335,10 +506,29 @@ install_binary() {
         CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -ldflags="-s -w" -o "$built" ./cmd/minirail
     )
     install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$built" /opt/minirail/bin/minirail
+    install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$SCRIPT_DIR/backup.sh" /opt/minirail/bin/backup.sh
     rm -f "$built"
 }
 
+# require_expected_network stops before compose tries to recreate a network
+# that still has containers attached. It never deletes anything.
+require_expected_network() {
+    local layout
+    layout="$(docker network inspect minirail -f '{{range .IPAM.Config}}{{.Subnet}}|{{.IPRange}} {{end}}' 2>/dev/null)" || return 0
+    if [[ "$layout" == *"${MINIRAIL_NET_SUBNET}|${MINIRAIL_NET_IP_RANGE} "* ]]; then
+        return 0
+    fi
+    echo "The Docker network 'minirail' exists but is not ${MINIRAIL_NET_SUBNET} with ip_range ${MINIRAIL_NET_IP_RANGE} (found: ${layout:-none})."
+    echo "Migrate by hand, then re-run this script:"
+    echo '  1. Remove app containers:  docker rm -f $(docker ps -aq --filter network=minirail)'
+    echo "  2. Remove the network:     docker network rm minirail"
+    echo "  3. Re-run vps-setup.sh. Caddy and Postgres are recreated; their volumes are kept."
+    echo "Apps stay down until the minirail console redeploys them."
+    return 1
+}
+
 compose_up() {
+    require_expected_network
     docker compose --env-file "$MINIRAIL_ENV_FILE" \
         -f "$MINIRAIL_PLATFORM_DIR/platform.compose.yml" up -d
     local container state
@@ -356,6 +546,41 @@ install_systemd() {
     systemctl daemon-reload
     systemctl enable minirail
     systemctl restart minirail
+}
+
+install_backup_timer() {
+    install -d -m 0755 -o root -g root "$(dirname "$MINIRAIL_BACKUP_CONFIG")"
+    if [[ ! -e "$MINIRAIL_BACKUP_CONFIG" ]]; then
+        install -m 0600 -o root -g root /dev/null "$MINIRAIL_BACKUP_CONFIG"
+        printf '# BACKUP_AGE_RECIPIENT=age1...\n# BACKUP_SYNC_COMMAND=rclone copy "$BACKUP_DIR" remote:minirail\n' > "$MINIRAIL_BACKUP_CONFIG"
+    fi
+    cat > /etc/systemd/system/minirail-backup.service <<EOF
+[Unit]
+Description=minirail backup
+After=docker.service
+
+[Service]
+Type=oneshot
+User=${MINIRAIL_USER}
+Group=${MINIRAIL_USER}
+SupplementaryGroups=docker
+EnvironmentFile=-${MINIRAIL_BACKUP_CONFIG}
+ExecStart=/opt/minirail/bin/backup.sh
+EOF
+    cat > /etc/systemd/system/minirail-backup.timer <<EOF
+[Unit]
+Description=Nightly minirail backup
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now minirail-backup.timer
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

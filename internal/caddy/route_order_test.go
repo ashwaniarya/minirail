@@ -3,9 +3,9 @@ package caddy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -137,22 +137,17 @@ func (s *routeStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(s.routes)
-	case http.MethodDelete:
-		index, err := strconv.Atoi(suffix)
-		if err != nil || index < 0 || index >= len(s.routes) {
+	case http.MethodPatch:
+		if suffix != "" {
 			http.NotFound(w, r)
 			return
 		}
-		s.routes = append(s.routes[:index], s.routes[index+1:]...)
-		w.WriteHeader(http.StatusOK)
-	case http.MethodPost:
-		// Caddy appends. An index in the path does not insert.
-		var route map[string]interface{}
-		if err := json.NewDecoder(r.Body).Decode(&route); err != nil {
+		var routes []map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&routes); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		s.routes = append(s.routes, route)
+		s.routes = routes
 		w.WriteHeader(http.StatusOK)
 	default:
 		http.Error(w, "unsupported", http.StatusMethodNotAllowed)
@@ -215,4 +210,30 @@ func dialOf(route map[string]interface{}) string {
 	upstream, _ := upstreams[0].(map[string]interface{})
 	dial, _ := upstream["dial"].(string)
 	return dial
+}
+
+func TestConcurrentDeploysKeepEveryRoute(t *testing.T) {
+	store := &routeStore{routes: []map[string]interface{}{
+		{"@id": "catchall", "match": []interface{}{map[string]interface{}{"host": []interface{}{"*.localhost"}}}},
+	}}
+	server := httptest.NewServer(store)
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	var group sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		group.Add(1)
+		go func(i int) {
+			defer group.Done()
+			app := apps.App{Name: fmt.Sprintf("app%d", i), Type: apps.Web, Port: 8080}
+			if err := client.AddRoute(context.Background(), app, "localhost", "container", 8080); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	group.Wait()
+
+	if routes := store.snapshot(); len(routes) != 11 {
+		t.Fatalf("got %d routes, want 11 (%v)", len(routes), hostsOf(routes))
+	}
 }

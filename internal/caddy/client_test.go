@@ -33,9 +33,11 @@ func TestAddRoute(t *testing.T) {
 			w.Write([]byte("[]"))
 			return
 		}
-		if r.Method == "POST" && r.URL.Path == "/config/apps/http/servers/srv0/routes/-" {
+		if r.Method == "PATCH" && r.URL.Path == "/config/apps/http/servers/srv0/routes" {
 			routeAdded = true
-			json.NewDecoder(r.Body).Decode(&capturedRoute)
+			var written []map[string]interface{}
+			json.NewDecoder(r.Body).Decode(&written)
+			capturedRoute = written[0]
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -86,6 +88,63 @@ func TestAddRoute(t *testing.T) {
 	}
 }
 
+func addRouteHandlers(t *testing.T, hsts bool) []interface{} {
+	t.Helper()
+	var captured map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Write([]byte("[]"))
+			return
+		}
+		var written []map[string]interface{}
+		json.NewDecoder(r.Body).Decode(&written)
+		captured = written[0]
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	client.HSTS = hsts
+	app := apps.App{Name: "testapp", Type: apps.Web, Port: 8080}
+	if err := client.AddRoute(context.Background(), app, "example.com", "172.18.0.5", 8080); err != nil {
+		t.Fatalf("AddRoute: %v", err)
+	}
+	return captured["handle"].([]interface{})
+}
+
+func TestAddRouteHSTSHandler(t *testing.T) {
+	handlers := addRouteHandlers(t, true)
+	if len(handlers) != 2 {
+		t.Fatalf("handlers: got %d, want 2", len(handlers))
+	}
+	headers := handlers[0].(map[string]interface{})
+	if headers["handler"] != "headers" || handlers[1].(map[string]interface{})["handler"] != "reverse_proxy" {
+		t.Fatalf("handler order: got %v", handlers)
+	}
+	response := headers["response"].(map[string]interface{})
+	value := response["set"].(map[string]interface{})["Strict-Transport-Security"].([]interface{})
+	if response["deferred"] != true || value[0] != HSTSHeaderValue {
+		t.Errorf("response: got %v", response)
+	}
+}
+
+func TestAddRouteWithoutHSTS(t *testing.T) {
+	handlers := addRouteHandlers(t, false)
+	if len(handlers) != 1 || handlers[0].(map[string]interface{})["handler"] != "reverse_proxy" {
+		t.Errorf("handlers: got %v, want only reverse_proxy", handlers)
+	}
+}
+
+func TestParseHSTSSetting(t *testing.T) {
+	for setting, want := range map[string]bool{"": true, "on": true, "off": false} {
+		if got, err := ParseHSTSSetting(setting); err != nil || got != want {
+			t.Errorf("ParseHSTSSetting(%q) = %v, %v; want %v, nil", setting, got, err, want)
+		}
+	}
+	if _, err := ParseHSTSSetting("maybe"); err == nil {
+		t.Error("ParseHSTSSetting(\"maybe\") = nil error, want error")
+	}
+}
+
 func TestAddRouteNonWebApp(t *testing.T) {
 	client := NewClient("http://localhost:2019")
 	app := apps.App{
@@ -102,7 +161,7 @@ func TestAddRouteNonWebApp(t *testing.T) {
 
 func TestRemoveRoute(t *testing.T) {
 	callCount := 0
-	routeIndex := -1
+	var remaining []map[string]interface{}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		callCount++
@@ -124,8 +183,8 @@ func TestRemoveRoute(t *testing.T) {
 				},
 			}
 			json.NewEncoder(w).Encode(routes)
-		} else if r.Method == "DELETE" && r.URL.Path == "/config/apps/http/servers/srv0/routes/1" {
-			routeIndex = 1
+		} else if r.Method == "PATCH" && r.URL.Path == "/config/apps/http/servers/srv0/routes" {
+			json.NewDecoder(r.Body).Decode(&remaining)
 			w.WriteHeader(http.StatusOK)
 		} else {
 			w.WriteHeader(http.StatusNotFound)
@@ -142,11 +201,11 @@ func TestRemoveRoute(t *testing.T) {
 	}
 
 	if callCount != 2 {
-		t.Errorf("Expected 2 HTTP calls (GET + DELETE), got %d", callCount)
+		t.Errorf("Expected 2 HTTP calls (GET + PATCH), got %d", callCount)
 	}
 
-	if routeIndex != 1 {
-		t.Errorf("Expected to delete route at index 1, got %d", routeIndex)
+	if len(remaining) != 1 || remaining[0]["@id"] != "minirail-otherapp" {
+		t.Errorf("Expected only minirail-otherapp to remain, got %v", remaining)
 	}
 }
 
@@ -172,7 +231,7 @@ func TestRemoveRouteNotFound(t *testing.T) {
 }
 
 func TestUpdateRoute(t *testing.T) {
-	postPath := ""
+	patchPath := ""
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
@@ -180,10 +239,8 @@ func TestUpdateRoute(t *testing.T) {
 				{"@id": "minirail-testapp"},
 			}
 			json.NewEncoder(w).Encode(routes)
-		} else if r.Method == "DELETE" {
-			w.WriteHeader(http.StatusOK)
-		} else if r.Method == "POST" {
-			postPath = r.URL.Path
+		} else if r.Method == "PATCH" {
+			patchPath = r.URL.Path
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -202,8 +259,8 @@ func TestUpdateRoute(t *testing.T) {
 		t.Fatalf("UpdateRoute: %v", err)
 	}
 
-	if postPath != "/config/apps/http/servers/srv0/routes/-" {
-		t.Errorf("route posted to %q, want the routes collection", postPath)
+	if patchPath != "/config/apps/http/servers/srv0/routes" {
+		t.Errorf("route patched at %q, want the routes collection", patchPath)
 	}
 }
 

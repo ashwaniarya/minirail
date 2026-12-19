@@ -16,14 +16,22 @@ app_repo="${APP_REPO:-https://github.com/ashwaniarya/minirail}"
 app_branch="${APP_BRANCH:-$(git rev-parse --abbrev-ref HEAD)}"
 app_root="${APP_ROOT:-examples/hello-node}"
 admin_user="${ADMIN_USER:-admin}"
-admin_pass="${ADMIN_PASS:-admin}"
+admin_pass="${ADMIN_PASS:?set ADMIN_PASS}"
 caddy_admin_ip="${CADDY_ADMIN_IP:-172.30.255.2}"
 minirail_port="${MINIRAIL_PORT:-8080}"
 postgres_port="${POSTGRES_PORT:-5432}"
-work="${VPS_E2E_WORK:-/tmp/minirail-vps-e2e}"
+umask 077
+work="$(mktemp -d)"
+# Compose project for this test only: its volumes are <project>_pg_data etc.,
+# never the production minirail-platform_* volumes.
+e2e_project="${VPS_E2E_PROJECT:-minirail-e2e}"
 evidence="${VPS_E2E_EVIDENCE:-/opt/cursor/artifacts/vps-e2e.txt}"
 
 say() { printf '%s\n' "$*"; }
+
+admin_curl() {
+    printf 'user = "%s:%s"\n' "$admin_user" "$admin_pass" | curl --config - "$@"
+}
 
 port_is_busy() {
     python3 "$root/scripts/port_is_busy.py" "$1"
@@ -52,9 +60,36 @@ cleanup_note() {
     if [[ -f "$work/minirail.pid" ]]; then
         kill "$(cat "$work/minirail.pid")" 2>/dev/null || true
     fi
+    rm -rf "$work"
 }
 
 trap cleanup_note EXIT
+
+# Container and network names are fixed by platform.compose.yml, so a host that
+# runs production minirail cannot also run this test. Refuse unless told so.
+owned_by_e2e() {
+    [[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null || true)" == "$e2e_project" ]]
+}
+prod_found=()
+for existing in minirail-caddy minirail-postgres; do
+    if docker inspect "$existing" >/dev/null 2>&1 && ! owned_by_e2e "$existing"; then
+        prod_found+=("container $existing")
+    fi
+done
+if docker network inspect minirail >/dev/null 2>&1 &&
+    [[ "$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' minirail)" != "$e2e_project" ]]; then
+    prod_found+=("network minirail")
+fi
+for existing in $(docker volume ls -q --filter name=minirail-platform_); do
+    prod_found+=("volume $existing")
+done
+if ((${#prod_found[@]})) && [[ "${VPS_E2E_CONFIRM_DESTROY:-}" != "destroy-minirail-on-this-host" ]]; then
+    say "Refusing to run: this host already has minirail platform resources:"
+    printf '  %s\n' "${prod_found[@]}"
+    say "This test deletes the minirail network and every container on it. Run it on a clean host,"
+    say "or set VPS_E2E_CONFIRM_DESTROY=destroy-minirail-on-this-host if you accept that."
+    exit 1
+fi
 
 say "Stopping a previous local stack so ports 80 and ${postgres_port} are free"
 docker compose -f "$root/docker-compose.local.yml" down --remove-orphans >/dev/null 2>&1 || true
@@ -65,7 +100,7 @@ if ((${#stale[@]})); then
 fi
 docker rm -f minirail-caddy minirail-postgres minirail-caddy-local minirail-postgres-local >/dev/null 2>&1 || true
 # A reused Postgres volume keeps the first password. This run generates a new one.
-docker volume rm minirail-platform_pg_data minirail-platform_caddy_data minirail-platform_caddy_config >/dev/null 2>&1 || true
+docker volume rm "${e2e_project}_pg_data" "${e2e_project}_caddy_data" "${e2e_project}_caddy_config" >/dev/null 2>&1 || true
 if [[ -f "$work/minirail.pid" ]]; then
     kill "$(cat "$work/minirail.pid")" 2>/dev/null || true
 fi
@@ -83,9 +118,7 @@ if port_is_busy "$postgres_port"; then
     exit 1
 fi
 
-rm -rf "$work"
 mkdir -p "$work/data" "$work/builds" "$(dirname "$evidence")"
-umask 077
 openssl rand -hex 24 > "$work/pg-password"
 chmod 600 "$work/pg-password"
 
@@ -110,7 +143,7 @@ fi
 docker network rm minirail-caddy-admin >/dev/null 2>&1 || true
 
 say "Starting Caddy and Postgres from bootstrap/platform.compose.yml"
-docker compose --env-file "$work/compose.env" -f "$root/bootstrap/platform.compose.yml" up -d
+docker compose -p "$e2e_project" --env-file "$work/compose.env" -f "$root/bootstrap/platform.compose.yml" up -d
 
 postgres_healthy() {
     [[ "$(docker inspect -f '{{.State.Health.Status}}' minirail-postgres 2>/dev/null || true)" == "healthy" ]]
@@ -127,9 +160,9 @@ go build -o "$work/minirail" ./cmd/minirail
 {
     printf 'DOMAIN=localhost\n'
     printf 'ADMIN_PASSWORD=%s\n' "$admin_pass"
-    printf 'WEBHOOK_SECRET=vps-e2e-webhook\n'
+    printf 'WEBHOOK_SECRET=%s\n' "$(openssl rand -hex 32)"
     printf 'SCHEME=http\n'
-    printf 'ADDR=:%s\n' "$minirail_port"
+    printf 'ADDR=127.0.0.1:%s\n' "$minirail_port"
     printf 'APP_CPU_LIMIT=1\n'
     printf 'DATA_DIR=%s/data\n' "$work"
     printf 'BUILD_DIR=%s/builds\n' "$work"
@@ -148,10 +181,10 @@ set +a
 echo $! > "$work/minirail.pid"
 
 wait_until "minirail health" 20 \
-    curl -sf -u "${admin_user}:${admin_pass}" "http://127.0.0.1:${minirail_port}/healthz" -o /dev/null
+    admin_curl -sf "http://127.0.0.1:${minirail_port}/healthz" -o /dev/null
 
 say "Creating and deploying ${app_name} from ${app_branch}"
-curl -sf -u "${admin_user}:${admin_pass}" \
+admin_curl -sf \
     -d "name=${app_name}" \
     -d "repo=${app_repo}" \
     -d "branch=${app_branch}" \
@@ -160,7 +193,7 @@ curl -sf -u "${admin_user}:${admin_pass}" \
     -d "port=8080" \
     -o /dev/null \
     "http://127.0.0.1:${minirail_port}/apps/new"
-curl -sf -o /dev/null -w '%{http_code}\n' -u "${admin_user}:${admin_pass}" \
+admin_curl -sf -o /dev/null -w '%{http_code}\n' \
     -X POST "http://127.0.0.1:${minirail_port}/apps/${app_name}/deploy" \
     | grep -qx 303
 
@@ -171,7 +204,7 @@ wait_until "app route" 150 route_ok
 say "OK: route returned Hello from minirail"
 
 say "Attaching Postgres"
-attach_code="$(curl -s -o /dev/null -w '%{http_code}' -u "${admin_user}:${admin_pass}" \
+attach_code="$(admin_curl -s -o /dev/null -w '%{http_code}' \
     -X POST "http://127.0.0.1:${minirail_port}/apps/${app_name}/attach/postgres")"
 if [[ "$attach_code" != "303" ]]; then
     say "FAIL: attach postgres returned HTTP ${attach_code}"

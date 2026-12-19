@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +40,11 @@ type BuildRecord struct {
 	Log        string
 }
 
+const (
+	maxBuildsPerApp    = 20
+	maxBuildOutputByte = 256 * 1024
+)
+
 // Builder handles building container images from git repositories.
 type Builder struct {
 	GitHubToken  string
@@ -52,8 +59,12 @@ type Builder struct {
 
 // NewBuilder creates a Docker-based builder.
 func NewBuilder(githubToken, registry, registryUser, registryPass, buildDir string) (*Builder, error) {
-	if err := os.MkdirAll(buildDir, 0755); err != nil {
+	if err := os.MkdirAll(buildDir, 0700); err != nil {
 		return nil, fmt.Errorf("create build dir: %w", err)
+	}
+	// MkdirAll leaves the mode of a directory created by an older release untouched.
+	if err := os.Chmod(buildDir, 0700); err != nil {
+		return nil, fmt.Errorf("restrict build dir: %w", err)
 	}
 
 	return &Builder{
@@ -65,6 +76,8 @@ func NewBuilder(githubToken, registry, registryUser, registryPass, buildDir stri
 		builds:       make(map[string]*BuildRecord),
 	}, nil
 }
+
+const BuildTimeout = 30 * time.Minute
 
 // TriggerBuild starts a build for an app at a specific commit.
 func (b *Builder) TriggerBuild(ctx context.Context, app apps.App, sha string) error {
@@ -85,12 +98,13 @@ func (b *Builder) TriggerBuild(ctx context.Context, app apps.App, sha string) er
 		StartedAt: time.Now(),
 	}
 	b.builds[buildKey] = record
+	b.pruneBuilds(app.Name)
 	b.mu.Unlock()
 
 	// Build on a background context. The HTTP request must not own this work:
 	// a real clone plus image build often takes longer than any request timeout.
 	go func() {
-		buildCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		buildCtx, cancel := context.WithTimeout(context.Background(), BuildTimeout)
 		defer cancel()
 		if err := b.executeBuild(buildCtx, app, sha, record); err != nil {
 			log.Printf("build %s@%s failed: %v", app.Name, shortSHA(sha), err)
@@ -127,16 +141,57 @@ func (b *Builder) ListBuilds(appName string) []*BuildRecord {
 		}
 	}
 
-	// Sort by start time, newest first
-	for i := 0; i < len(builds)-1; i++ {
-		for j := i + 1; j < len(builds); j++ {
-			if builds[j].StartedAt.After(builds[i].StartedAt) {
-				builds[i], builds[j] = builds[j], builds[i]
-			}
-		}
-	}
+	sort.Slice(builds, func(i, j int) bool { return builds[i].StartedAt.After(builds[j].StartedAt) })
 
 	return builds
+}
+
+// pruneBuilds drops the oldest finished records of an app beyond maxBuildsPerApp.
+// Caller holds b.mu.
+func (b *Builder) pruneBuilds(appName string) {
+	var records []*BuildRecord
+	for _, record := range b.builds {
+		if record.AppName == appName {
+			records = append(records, record)
+		}
+	}
+	if len(records) <= maxBuildsPerApp {
+		return
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].StartedAt.After(records[j].StartedAt) })
+	for _, record := range records[maxBuildsPerApp:] {
+		if record.Status == StatusRunning || record.Status == StatusPending {
+			continue
+		}
+		delete(b.builds, buildKey(record.AppName, record.SHA))
+	}
+}
+
+// tailBuffer keeps only the last max bytes written, so a runaway build log
+// cannot exhaust control-plane memory.
+type tailBuffer struct {
+	mu   sync.Mutex
+	data []byte
+	max  int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.data = append(t.data, p...)
+	if len(t.data) > 2*t.max {
+		t.data = append([]byte(nil), t.data[len(t.data)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.data) > t.max {
+		return string(t.data[len(t.data)-t.max:])
+	}
+	return string(t.data)
 }
 
 func (b *Builder) executeBuild(ctx context.Context, app apps.App, sha string, record *BuildRecord) error {
@@ -157,7 +212,7 @@ func (b *Builder) executeBuild(ctx context.Context, app apps.App, sha string, re
 
 	// Create build workspace
 	workDir := filepath.Join(b.BuildDir, buildKey)
-	if err := os.MkdirAll(workDir, 0755); err != nil {
+	if err := os.MkdirAll(workDir, 0700); err != nil {
 		return b.markFailed(record, fmt.Errorf("create work dir: %w", err))
 	}
 	defer os.RemoveAll(workDir)
@@ -209,14 +264,8 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 		return fmt.Errorf("git remote: %w: %s", err, output)
 	}
 
-	// Set up credential helper for GitHub token
-	credHelper := fmt.Sprintf("!f() { echo username=x-access-token; echo password=%s; }; f", b.GitHubToken)
-	cmd = exec.CommandContext(ctx, "git", "-C", repoDir, "config", "credential.helper", credHelper)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git config: %w: %s", err, output)
-	}
-
 	cmd = exec.CommandContext(ctx, "git", "-C", repoDir, "fetch", "--depth", "1", "origin", sha)
+	cmd.Env = append(os.Environ(), gitAuthEnv(b.GitHubToken)...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git fetch: %w: %s", err, output)
 	}
@@ -226,31 +275,60 @@ func (b *Builder) cloneRepo(ctx context.Context, app apps.App, sha, workDir stri
 		return fmt.Errorf("git checkout: %w: %s", err, output)
 	}
 
+	if err := os.RemoveAll(filepath.Join(repoDir, ".git")); err != nil {
+		return fmt.Errorf("remove .git: %w", err)
+	}
+
 	return nil
 }
 
+// resolveInside follows symlinks and refuses any path that leaves repoDir.
+func resolveInside(repoDir, rel string) (string, error) {
+	base, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join(base, rel))
+	if err != nil {
+		return "", err
+	}
+	if resolved != base && !strings.HasPrefix(resolved, base+string(filepath.Separator)) {
+		return "", fmt.Errorf("%q resolves outside the repository", rel)
+	}
+	return resolved, nil
+}
+
 func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir string) (string, string, error) {
-	contextDir := filepath.Join(workDir, "repo", app.Root)
+	repoDir := filepath.Join(workDir, "repo")
+	contextDir, err := resolveInside(repoDir, app.Root)
+	if err != nil {
+		return "", "", fmt.Errorf("app root: %w", err)
+	}
 
 	imageTag := ImageRef(b.Registry, app.Name, sha)
 
 	// Check for Dockerfile
 	dockerfilePath := filepath.Join(contextDir, "Dockerfile")
-	if _, err := os.Stat(dockerfilePath); os.IsNotExist(err) {
+	if _, err := os.Lstat(dockerfilePath); os.IsNotExist(err) {
 		return "", "", fmt.Errorf("no Dockerfile found in %s (Railpack auto-detect not yet implemented)", app.Root)
+	}
+	if dockerfilePath, err = resolveInside(repoDir, filepath.Join(app.Root, "Dockerfile")); err != nil {
+		return "", "", fmt.Errorf("dockerfile: %w", err)
 	}
 
 	// Build image using Docker CLI
 	log.Printf("Building image %s from %s", imageTag, contextDir)
-	var buildOutput bytes.Buffer
+	buildOutput := &tailBuffer{max: maxBuildOutputByte}
 	cmd := exec.CommandContext(ctx, "docker", "build",
+		"--shm-size", "256m",
+		"--ulimit", "nproc=4096:4096",
 		"-t", imageTag,
 		"-f", dockerfilePath,
 		contextDir,
 	)
 
-	cmd.Stdout = io.MultiWriter(os.Stdout, &buildOutput)
-	cmd.Stderr = io.MultiWriter(os.Stderr, &buildOutput)
+	cmd.Stdout = io.MultiWriter(os.Stdout, buildOutput)
+	cmd.Stderr = io.MultiWriter(os.Stderr, buildOutput)
 
 	if err := cmd.Run(); err != nil {
 		return "", buildOutput.String(), fmt.Errorf("docker build: %w", err)
@@ -274,8 +352,8 @@ func (b *Builder) buildImage(ctx context.Context, app apps.App, sha, workDir str
 		}
 
 		pushCmd := exec.CommandContext(ctx, "docker", "push", imageTag)
-		pushCmd.Stdout = io.MultiWriter(os.Stdout, &buildOutput)
-		pushCmd.Stderr = io.MultiWriter(os.Stderr, &buildOutput)
+		pushCmd.Stdout = io.MultiWriter(os.Stdout, buildOutput)
+		pushCmd.Stderr = io.MultiWriter(os.Stderr, buildOutput)
 
 		if err := pushCmd.Run(); err != nil {
 			return "", buildOutput.String(), fmt.Errorf("docker push: %w", err)
@@ -381,29 +459,46 @@ func CreateTarArchive(srcDir string) (io.Reader, error) {
 	return &buf, nil
 }
 
+// gitAuthEnv hands the token to git through the environment, so it never reaches argv or .git/config.
+func gitAuthEnv(token string) []string {
+	return []string{
+		"MINIRAIL_GIT_TOKEN=" + token,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=credential.helper",
+		`GIT_CONFIG_VALUE_0=!f() { echo username=x-access-token; echo "password=$MINIRAIL_GIT_TOKEN"; }; f`,
+	}
+}
+
 // LsRemote resolves a branch to a commit SHA using git ls-remote.
 func LsRemote(githubToken string) func(ctx context.Context, repo, branch string) (string, error) {
 	return func(ctx context.Context, repo, branch string) (string, error) {
-		credHelper := fmt.Sprintf("!f() { echo username=x-access-token; echo password=%s; }; f", githubToken)
+		cmd := exec.CommandContext(ctx, "git", "ls-remote", repo, "refs/heads/"+branch)
+		cmd.Env = append(os.Environ(), gitAuthEnv(githubToken)...)
 
-		cmd := exec.CommandContext(ctx, "git",
-			"-c", fmt.Sprintf("credential.helper=%s", credHelper),
-			"ls-remote", repo, branch,
-		)
-
-		output, err := cmd.CombinedOutput()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		output, err := cmd.Output()
 		if err != nil {
-			return "", fmt.Errorf("git ls-remote: %w: %s", err, output)
+			return "", fmt.Errorf("git ls-remote: %w: %s", err, stderr.Bytes())
 		}
+		return parseLsRemote(output, branch)
+	}
+}
 
-		// Parse output: "<sha>\trefs/heads/<branch>"
-		parts := bytes.Fields(output)
-		if len(parts) < 1 {
-			return "", fmt.Errorf("no commit found for branch %s", branch)
+// parseLsRemote takes only the line whose ref is exactly refs/heads/<branch> and accepts only a full SHA.
+func parseLsRemote(output []byte, branch string) (string, error) {
+	for _, line := range bytes.Split(output, []byte("\n")) {
+		parts := bytes.Fields(line)
+		if len(parts) != 2 || string(parts[1]) != "refs/heads/"+branch {
+			continue
 		}
-
+		if !apps.ValidSHA(string(parts[0])) {
+			return "", fmt.Errorf("ls-remote returned an invalid commit for branch %s", branch)
+		}
 		return string(parts[0]), nil
 	}
+	return "", fmt.Errorf("no commit found for branch %s", branch)
 }
 
 // Status returns a human-readable build status.

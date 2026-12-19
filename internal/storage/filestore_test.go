@@ -159,3 +159,41 @@ func TestUpdateExistingApp(t *testing.T) {
 		t.Errorf("ListApps after update: got %d apps, want 1", len(allApps))
 	}
 }
+
+func TestAppsFileIsPrivate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, AppsFileName)
+	if err := os.WriteFile(path, []byte("[]"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	store := &FileStore{DataDir: dir}
+	if err := store.SaveApp(apps.App{Name: "x", Repo: "https://github.com/o/r", Branch: "main", Type: apps.Web, Port: 80, Root: ".", Replicas: 1}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("apps.json mode %v, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestFileStoreDirsArePrivateAndWritesLeaveNoTempFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	store, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveEnv("a", map[string]string{"K": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dir, EnvDir))
+	if err != nil || info.Mode().Perm() != 0700 {
+		t.Errorf("env dir mode %v err %v", info.Mode().Perm(), err)
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, EnvDir))
+	if len(entries) != 1 {
+		t.Errorf("want only the env file, got %d entries", len(entries))
+	}
+}

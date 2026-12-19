@@ -23,13 +23,19 @@ type FileStore struct {
 
 // NewFileStore creates a file-based storage backend.
 func NewFileStore(dataDir string) (*FileStore, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
 	envDir := filepath.Join(dataDir, EnvDir)
-	if err := os.MkdirAll(envDir, 0755); err != nil {
+	if err := os.MkdirAll(envDir, 0700); err != nil {
 		return nil, fmt.Errorf("create env dir: %w", err)
+	}
+
+	for _, dir := range []string{dataDir, envDir} {
+		if err := os.Chmod(dir, 0700); err != nil {
+			return nil, fmt.Errorf("chmod data dir: %w", err)
+		}
 	}
 
 	return &FileStore{
@@ -133,7 +139,7 @@ func (s *FileStore) SaveEnv(appName string, env map[string]string) error {
 		return fmt.Errorf("marshal env: %w", err)
 	}
 
-	if err := os.WriteFile(envFile, data, 0600); err != nil {
+	if err := writeFileAtomic(envFile, data); err != nil {
 		return fmt.Errorf("write env: %w", err)
 	}
 
@@ -187,9 +193,29 @@ func (s *FileStore) saveAppsUnlocked(allApps []apps.App) error {
 		return fmt.Errorf("marshal apps: %w", err)
 	}
 
-	if err := os.WriteFile(appsFile, data, 0644); err != nil {
+	if err := writeFileAtomic(appsFile, data); err != nil {
 		return fmt.Errorf("write apps: %w", err)
 	}
 
 	return nil
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), path)
 }

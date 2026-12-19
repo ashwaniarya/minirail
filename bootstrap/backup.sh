@@ -1,36 +1,72 @@
 #!/usr/bin/env bash
 # Nightly backup script for minirail
-# Run as cron: 0 2 * * * /opt/minirail/bin/backup.sh
+# Run by minirail-backup.timer (installed by vps-setup.sh), as the minirail user.
+# Settings come from /etc/minirail/backup.env (root-owned 0600, loaded by
+# systemd), so the minirail user cannot change them.
+# BACKUP_AGE_RECIPIENT encrypts every archive with age.
+# BACKUP_SYNC_COMMAND copies backups off the box and needs the recipient.
 
 set -euo pipefail
 
 BACKUP_DIR="${BACKUP_DIR:-/opt/minirail/backups}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
-REMOTE_BACKUP_ENABLED="${REMOTE_BACKUP_ENABLED:-false}"
-S3_BUCKET="${S3_BUCKET:-}"
+BACKUP_SYNC_COMMAND="${BACKUP_SYNC_COMMAND:-}"
+BACKUP_AGE_RECIPIENT="${BACKUP_AGE_RECIPIENT:-}"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+# Plaintext is written here, a sibling of BACKUP_DIR, so a sync of BACKUP_DIR never sees it.
+STAGING_DIR=""
 
 main() {
+    require_encryption_for_sync
     echo "🔄 Starting backup: $TIMESTAMP"
-    
+
+    umask 077
     mkdir -p "$BACKUP_DIR"
+    rm -rf "$(dirname "$BACKUP_DIR")"/.backup-staging.*
+    STAGING_DIR="$(mktemp -d "$(dirname "$BACKUP_DIR")/.backup-staging.XXXXXX")"
+    trap 'rm -rf "$STAGING_DIR"' EXIT
     
     backup_postgres
-    backup_volumes
+    backup_caddy_data
+    backup_env
     backup_app_data
+    publish_archives
     cleanup_old_backups
     
-    if [[ "$REMOTE_BACKUP_ENABLED" == "true" ]]; then
+    if [[ -n "$BACKUP_SYNC_COMMAND" ]]; then
         sync_to_remote
     fi
     
     echo "✅ Backup complete: $TIMESTAMP"
 }
 
+require_encryption_for_sync() {
+    if [[ -n "$BACKUP_SYNC_COMMAND" && -z "$BACKUP_AGE_RECIPIENT" ]]; then
+        echo "Refusing off-box sync: set BACKUP_AGE_RECIPIENT so archives are encrypted." >&2
+        exit 1
+    fi
+    if [[ -n "$BACKUP_AGE_RECIPIENT" ]] && ! command -v age >/dev/null 2>&1; then
+        echo "BACKUP_AGE_RECIPIENT is set but age is not installed." >&2
+        exit 1
+    fi
+}
+
+publish_archives() {
+    local plain_file
+    for plain_file in "$STAGING_DIR"/*.gz; do
+        [[ -f "$plain_file" ]] || continue
+        if [[ -n "$BACKUP_AGE_RECIPIENT" ]]; then
+            age -r "$BACKUP_AGE_RECIPIENT" -o "$BACKUP_DIR/$(basename "$plain_file").age" "$plain_file"
+        else
+            mv "$plain_file" "$BACKUP_DIR/"
+        fi
+    done
+}
+
 backup_postgres() {
     echo "📦 Backing up PostgreSQL..."
     
-    local backup_file="$BACKUP_DIR/postgres-$TIMESTAMP.sql.gz"
+    local backup_file="$STAGING_DIR/postgres-$TIMESTAMP.sql.gz"
     
     docker exec minirail-postgres pg_dumpall -U postgres | gzip > "$backup_file"
     
@@ -38,24 +74,34 @@ backup_postgres() {
     echo "   PostgreSQL backup: $size → $backup_file"
 }
 
-backup_volumes() {
-    echo "📦 Backing up Docker volumes..."
-    
-    local backup_file="$BACKUP_DIR/volumes-$TIMESTAMP.tar.gz"
-    
-    if [[ -d /var/lib/minirail/volumes ]]; then
-        tar czf "$backup_file" -C /var/lib/minirail volumes
-        local size=$(du -h "$backup_file" | cut -f1)
-        echo "   Volumes backup: $size → $backup_file"
-    else
-        echo "   No volumes to backup"
-    fi
+backup_caddy_data() {
+    echo "📦 Backing up Caddy data (certificates, ACME account)..."
+
+    local backup_file="caddy-data-$TIMESTAMP.tar.gz"
+    local caddy_image
+    caddy_image="$(docker inspect -f '{{.Config.Image}}' minirail-caddy)"
+
+    # Caddy's files are root-owned and private, so tar runs as root in the
+    # container and hands the archive back to the invoking user.
+    docker run --rm --volumes-from minirail-caddy:ro -v "$STAGING_DIR:/backup" \
+        "$caddy_image" sh -c 'tar czf "/backup/$1" -C /data . && chown "$2" "/backup/$1"' \
+        _ "$backup_file" "$(id -u):$(id -g)"
+    echo "   Caddy data backup: $(du -h "$STAGING_DIR/$backup_file" | cut -f1)"
+}
+
+backup_env() {
+    echo "📦 Backing up .env and Postgres password..."
+
+    local backup_file="$STAGING_DIR/env-$TIMESTAMP.tar.gz"
+
+    tar czf "$backup_file" -C /opt/minirail .env postgres-password.txt
+    echo "   Env backup: $(du -h "$backup_file" | cut -f1) → $backup_file"
 }
 
 backup_app_data() {
     echo "📦 Backing up app data..."
     
-    local backup_file="$BACKUP_DIR/app-data-$TIMESTAMP.tar.gz"
+    local backup_file="$STAGING_DIR/app-data-$TIMESTAMP.tar.gz"
     
     if [[ -d /opt/minirail/data ]]; then
         tar czf "$backup_file" -C /opt/minirail data
@@ -71,29 +117,22 @@ cleanup_old_backups() {
     
     find "$BACKUP_DIR" -name "*.sql.gz" -mtime "+$BACKUP_RETENTION_DAYS" -delete
     find "$BACKUP_DIR" -name "*.tar.gz" -mtime "+$BACKUP_RETENTION_DAYS" -delete
+    find "$BACKUP_DIR" -name "*.age" -mtime "+$BACKUP_RETENTION_DAYS" -delete
     
     echo "   Cleanup complete"
 }
 
+# BACKUP_SYNC_COMMAND is any shell command that copies "$BACKUP_DIR" off
+# this box (rclone, rsync, restic, ...). It sees BACKUP_DIR and TIMESTAMP.
 sync_to_remote() {
-    if [[ -z "$S3_BUCKET" ]]; then
-        echo "⚠️  S3_BUCKET not set, skipping remote sync"
-        return
+    local leftover
+    leftover="$(find "$BACKUP_DIR" -type f \( -name '*.gz' -o -name '*.sql' -o -name '*.tar' \) -print -quit)"
+    if [[ -n "$leftover" ]]; then
+        echo "Refusing off-box sync: plaintext archive in $BACKUP_DIR ($leftover). Encrypt or remove it." >&2
+        exit 1
     fi
-    
-    echo "☁️  Syncing to S3: $S3_BUCKET..."
-    
-    if ! command -v aws &>/dev/null; then
-        echo "   ⚠️  AWS CLI not installed, skipping remote sync"
-        return
-    fi
-    
-    aws s3 sync "$BACKUP_DIR" "s3://$S3_BUCKET/minirail-backups/" \
-        --exclude "*" \
-        --include "postgres-$TIMESTAMP.sql.gz" \
-        --include "volumes-$TIMESTAMP.tar.gz" \
-        --include "app-data-$TIMESTAMP.tar.gz"
-    
+    echo "☁️  Running BACKUP_SYNC_COMMAND..."
+    BACKUP_DIR="$BACKUP_DIR" TIMESTAMP="$TIMESTAMP" bash -c "$BACKUP_SYNC_COMMAND"
     echo "   Remote sync complete"
 }
 

@@ -35,10 +35,10 @@
 </table>
 
 <h2>Logs</h2>
-<button onclick="showLogs('build')">Build logs</button>
-<button onclick="showLogs('runtime')">Runtime logs</button>
+<button data-logs="build">Build logs</button>
+<button data-logs="runtime">Runtime logs</button>
 <pre id="logs"></pre>
-<script>
+<script nonce="{{nonce}}">
 function showLogs(source) {
   const output = document.getElementById("logs");
   output.textContent = "loading...";
@@ -47,13 +47,17 @@ function showLogs(source) {
     .then((text) => { output.textContent = text; })
     .catch((error) => { output.textContent = String(error); });
 }
+document.querySelectorAll("[data-logs]").forEach((button) => button.addEventListener("click", () => showLogs(button.dataset.logs)));
+document.querySelectorAll("form[data-confirm]").forEach((form) => form.addEventListener("submit", (event) => {
+  if (!confirm(form.dataset.confirm)) event.preventDefault();
+}));
 </script>
 
 <h2>Auto-deploy</h2>
 <p>In GitHub: Settings → Webhooks → Add webhook. Payload URL <code>{{.WebhookURL}}</code>, content type <code>application/json</code>, secret = <code>WEBHOOK_SECRET</code> from your <code>.env</code> file, event: push.</p>
 
 <h2>Delete</h2>
-<form method="post" action="/apps/{{.App.Name}}/delete" onsubmit="return confirm('Delete {{.App.Name}}? The database is kept.')">
+<form method="post" action="/apps/{{.App.Name}}/delete" data-confirm="Delete {{.App.Name}}? The database is kept.">
 <button>Delete app</button>
 </form>
 {{end}}

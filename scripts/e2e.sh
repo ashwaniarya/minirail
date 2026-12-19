@@ -2,7 +2,7 @@
 # End-to-end test for minirail with Docker + Caddy
 # Tests: create app, deploy, verify routing via Caddy, redeploy, delete
 
-set -e
+set -euo pipefail
 
 # MINIRAIL_PORT is the same setting run-local.sh writes into .env.local.
 # A value already exported by the caller wins over the file.
@@ -22,9 +22,10 @@ fi
 [ -n "$caller_caddy_admin_port" ] && CADDY_ADMIN_PORT="$caller_caddy_admin_port"
 [ -n "$caller_admin_password" ] && ADMIN_PASSWORD="$caller_admin_password"
 if [ -z "${MINIRAIL_PORT:-}" ] && [ -n "${ADDR:-}" ]; then
-    MINIRAIL_PORT="${ADDR#:}"
+    MINIRAIL_PORT="${ADDR##*:}"
 fi
 MINIRAIL_PORT="${MINIRAIL_PORT:-8080}"
+[[ "$MINIRAIL_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "invalid MINIRAIL_PORT: $MINIRAIL_PORT" >&2; exit 1; }
 CADDY_HTTP_PORT="${CADDY_HTTP_PORT:-80}"
 CADDY_ADMIN_PORT="${CADDY_ADMIN_PORT:-2019}"
 if [ -n "$caller_minirail_url" ]; then
@@ -35,7 +36,11 @@ fi
 CADDY_URL="http://localhost:${CADDY_HTTP_PORT}"
 CADDY_ADMIN_URL="http://localhost:${CADDY_ADMIN_PORT}"
 ADMIN_USER="${ADMIN_USER:-admin}"
-ADMIN_PASS="${ADMIN_PASS:-${ADMIN_PASSWORD:-admin}}"
+ADMIN_PASS="${ADMIN_PASS:-${ADMIN_PASSWORD:?set ADMIN_PASSWORD or ADMIN_PASS}}"
+
+admin_curl() {
+  printf 'user = "%s:%s"\n' "$ADMIN_USER" "$ADMIN_PASS" | curl --config - "$@"
+}
 APP_NAME="${APP_NAME:-e2e-test}"
 APP_REPO="${APP_REPO:-https://github.com/ashwaniarya/minirail}"
 # Default to PR branch which has examples/hello-node
@@ -59,14 +64,14 @@ fi
 
 # Check console.localhost loads
 echo "✓ Testing console.localhost..."
-if ! curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -H "Host: console.localhost" "${CADDY_URL}/" | grep -q "Apps"; then
+if ! admin_curl -sf -H "Host: console.localhost" "${CADDY_URL}/" | grep -q "Apps"; then
   echo "❌ console.localhost not working"
   exit 1
 fi
 
 # Create app
 echo "✓ Creating app '$APP_NAME'..."
-curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/new" \
+admin_curl -sf -X POST "$MINIRAIL_URL/apps/new" \
   -d "name=$APP_NAME" \
   -d "repo=$APP_REPO" \
   -d "branch=$APP_BRANCH" \
@@ -77,7 +82,7 @@ curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/new" \
 # Deploy must return immediately. The build continues in the background.
 echo "✓ Deploying app..."
 deploy_started=$(date +%s)
-deploy_code=$(curl -s -o /dev/null -w "%{http_code}" -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy")
+deploy_code=$(admin_curl -s -o /dev/null -w "%{http_code}" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy")
 deploy_http_seconds=$(( $(date +%s) - deploy_started ))
 echo "  HTTP $deploy_code in ${deploy_http_seconds}s"
 if [ "$deploy_code" != "303" ] && [ "$deploy_code" != "200" ]; then
@@ -123,7 +128,7 @@ fi
 # and the route answers again. A slow clone can take well over 60s.
 echo "✓ Testing redeploy..."
 OLD_CONTAINER=$(docker inspect -f '{{.Id}}' "minirail-$APP_NAME-web")
-redeploy_code=$(curl -s -o /dev/null -w "%{http_code}" -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy")
+redeploy_code=$(admin_curl -s -o /dev/null -w "%{http_code}" -X POST "$MINIRAIL_URL/apps/$APP_NAME/deploy")
 echo "  HTTP $redeploy_code"
 replaced=0
 for i in $(seq 1 240); do
@@ -144,7 +149,7 @@ fi
 
 # Delete test
 echo "✓ Testing delete..."
-curl -sf -u "$ADMIN_USER:$ADMIN_PASS" -X POST "$MINIRAIL_URL/apps/$APP_NAME/delete" > /dev/null
+admin_curl -sf -X POST "$MINIRAIL_URL/apps/$APP_NAME/delete" > /dev/null
 sleep 2
 if docker ps | grep -q "minirail-$APP_NAME-web"; then
   echo "❌ Container not removed"

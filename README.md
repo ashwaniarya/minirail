@@ -65,7 +65,7 @@ cd minirail
 
 # Open dashboard
 # http://console.localhost
-# Default credentials: admin / admin (local dev only)
+# Username: admin. The password is ADMIN_PASSWORD in .env.local (generated on first run)
 
 # Deploy sample app
 # In dashboard: click "New App"
@@ -134,7 +134,7 @@ What that run does, in order:
 
 1. Installs Docker Engine
 2. Creates the `minirail` user in the `docker` group (the group exists only after Docker is installed)
-3. Opens 22, 80, and 443 with iptables and saves them with netfilter-persistent
+3. Opens 22, 80, and 443 with iptables. `minirail-firewall.service` re-applies the rules at boot and before each Docker start, after `netfilter-persistent.service` when that unit exists
 4. Installs Go and builds `/opt/minirail/bin/minirail`
 5. Starts Caddy and Postgres with `bootstrap/platform.compose.yml`
 6. Writes `/opt/minirail/.env` and installs the systemd unit
@@ -156,7 +156,7 @@ sudo grep '^ADMIN_PASSWORD=' /opt/minirail/.env
 | MINIRAIL_FIREWALL | What happens |
 |---|---|
 | `iptables` (default) | Host rules for 22, 80, 443. Use this on Oracle. |
-| `none` | Script does not touch the host firewall. Use the cloud firewall (a good fit for Hetzner). |
+| `none` | The script applies only the DOCKER-USER rules: app containers cannot reach cloud metadata (169.254.0.0/16, DNS to 169.254.169.254 still works). It adds or changes no host INPUT rule, so the console port (default 8080, plain HTTP on all interfaces) stays open to app containers and to the network. Block that port for every source except loopback and the Caddy container address in your own host firewall. A cloud firewall alone is not enough, because it never sees container traffic. Allow only 22, 80, and 443 there so the admin password does not travel in clear. |
 | `ufw` | Runs ufw. Do not use this on Oracle Ubuntu images. |
 
 ```bash
@@ -234,7 +234,7 @@ The app connects on the Docker network. The hostname is `postgres` and the port 
 
 In your GitHub repo:
 1. Go to Settings > Webhooks > Add webhook
-2. **Payload URL**: `https://console.yourdomain.com/webhook`
+2. **Payload URL**: `https://console.yourdomain.com/webhook/github`
 3. **Content type**: `application/json`
 4. **Secret**: Get from `.env` file on VPS: `WEBHOOK_SECRET` value
 5. **Events**: Just the push event
@@ -283,7 +283,8 @@ Honest list of what is not yet implemented or has constraints:
 **Current Design Constraints:**
 - **Single host**: All containers run on one VPS (vertical scaling only)
 - **Docker networking**: Containers use minirail bridge network with stable names, Caddy routes to container:port automatically. For VMs with broken bridge networking, set `USE_PUBLISHED_PORTS=true` to fall back to published ports via host.docker.internal
-- **Resource limits**: 512 MB memory per app. CPU defaults to 1 and is `APP_CPU_LIMIT` (Docker `--cpus`, for example `0.5` or `2`)
+- **Resource limits**: Memory defaults to 512m and is `APP_MEMORY_LIMIT` (Docker `--memory`, for example `1g`, minimum `64m`). CPU defaults to 1 and is `APP_CPU_LIMIT` (Docker `--cpus`, for example `0.5` or `2`)
+- **HSTS**: minirail sends `Strict-Transport-Security: max-age=31536000` (no `includeSubDomains`) on app routes and the console. `APP_HSTS` is `on` (default) or `off`; anything else fails startup
 - **No secrets management**: Environment variables stored in plain JSON files
 - **Basic auth only**: One admin password for entire dashboard (no user accounts)
 
@@ -304,7 +305,7 @@ go build -o minirail ./cmd/minirail
 # Run locally (requires Postgres and Caddy)
 export POSTGRES_URL="postgres://user:pass@localhost:5432/minirail"
 export CADDY_ADMIN_URL="http://localhost:2019"
-export ADMIN_PASSWORD="admin"
+export ADMIN_PASSWORD="<ADMIN_PASSWORD from .env.local>"
 export DATA_DIR="./data-dev"
 export BUILD_DIR="./builds-dev"
 ./minirail

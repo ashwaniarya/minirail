@@ -1,4 +1,5 @@
 {
+    # shortcut: local dev only, apps deployed locally can reach this admin port; production binds it to an isolated network
     admin :2019
     auto_https off
 }
