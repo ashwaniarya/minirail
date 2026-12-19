@@ -434,7 +434,10 @@ func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env m
 	if cpu == "" {
 		cpu = DefaultCPULimit
 	}
-	memory := c.MemoryLimit
+	memory := app.Memory
+	if memory == "" {
+		memory = c.MemoryLimit
+	}
 	if memory == "" {
 		memory = DefaultMemoryLimit
 	}
@@ -462,6 +465,10 @@ func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env m
 		"--label", fmt.Sprintf("%s=%s", LabelType, app.Type),
 		"--label", fmt.Sprintf("%s=%s", LabelSHA, deployedSHA),
 		"--label", fmt.Sprintf("%s=%t", LabelPostgres, hasPlatformDatabase(env)),
+	}
+	for _, volume := range app.Volumes {
+		name, mountPath, _ := strings.Cut(volume, ":")
+		args = append(args, "-v", apps.VolumeName(app.Name, name)+":"+mountPath)
 	}
 	if app.Type == apps.Web {
 		args = append(args, "-e", fmt.Sprintf("PORT=%d", app.Port))
