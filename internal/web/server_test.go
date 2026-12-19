@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"minirail/internal/apps"
+	"minirail/internal/caddy"
 )
 
 func TestVerifySignature(t *testing.T) {
@@ -462,6 +463,25 @@ func TestRequireAdminSetsSecurityHeaders(t *testing.T) {
 	}
 	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Error("missing strict Content-Security-Policy")
+	}
+}
+
+func TestRequireAdminHSTSHeader(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		server := &Server{Config: apps.Config{AdminPassword: "pw"}, HSTS: enabled}
+		handler := server.requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/", nil)
+		req.SetBasicAuth("admin", "pw")
+		handler.ServeHTTP(rec, req)
+		got := rec.Header().Get("Strict-Transport-Security")
+		want := ""
+		if enabled {
+			want = caddy.HSTSHeaderValue
+		}
+		if got != want {
+			t.Errorf("HSTS=%v: got %q, want %q", enabled, got, want)
+		}
 	}
 }
 

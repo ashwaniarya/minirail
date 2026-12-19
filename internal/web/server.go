@@ -87,6 +87,7 @@ type Server struct {
 	Builder     *build.Builder
 	DockerCLI   *docker.CLI
 	CaddyClient *caddy.Client
+	HSTS        bool
 	Provision   func(ctx context.Context, appName string) (string, error)
 
 	loginFailures     loginThrottle
@@ -391,6 +392,9 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		header.Set("X-Frame-Options", "DENY")
 		header.Set("X-Content-Type-Options", "nosniff")
 		header.Set("Referrer-Policy", "no-referrer")
+		if s.HSTS {
+			header.Set("Strict-Transport-Security", caddy.HSTSHeaderValue)
+		}
 		nonce := newNonce()
 		header.Set("Content-Security-Policy", fmt.Sprintf(dashboardCSPFormat, nonce))
 		r = r.WithContext(context.WithValue(r.Context(), nonceKey{}, nonce))

@@ -60,6 +60,10 @@ func run() error {
 
 	// Initialize Caddy client
 	caddyClient := caddy.NewClient(config.CaddyAdminURL)
+	caddyClient.HSTS, err = caddy.ParseHSTSSetting(os.Getenv("APP_HSTS"))
+	if err != nil {
+		return err
+	}
 
 	// Check Caddy health
 	if err := caddyClient.Health(ctx); err != nil {
@@ -89,6 +93,7 @@ func run() error {
 		Builder:     builder,
 		DockerCLI:   dockerCLI,
 		CaddyClient: caddyClient,
+		HSTS:        caddyClient.HSTS,
 	}
 
 	if config.PGAdminURL != "" {

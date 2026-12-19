@@ -88,6 +88,63 @@ func TestAddRoute(t *testing.T) {
 	}
 }
 
+func addRouteHandlers(t *testing.T, hsts bool) []interface{} {
+	t.Helper()
+	var captured map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.Write([]byte("[]"))
+			return
+		}
+		var written []map[string]interface{}
+		json.NewDecoder(r.Body).Decode(&written)
+		captured = written[0]
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	client.HSTS = hsts
+	app := apps.App{Name: "testapp", Type: apps.Web, Port: 8080}
+	if err := client.AddRoute(context.Background(), app, "example.com", "172.18.0.5", 8080); err != nil {
+		t.Fatalf("AddRoute: %v", err)
+	}
+	return captured["handle"].([]interface{})
+}
+
+func TestAddRouteHSTSHandler(t *testing.T) {
+	handlers := addRouteHandlers(t, true)
+	if len(handlers) != 2 {
+		t.Fatalf("handlers: got %d, want 2", len(handlers))
+	}
+	headers := handlers[0].(map[string]interface{})
+	if headers["handler"] != "headers" || handlers[1].(map[string]interface{})["handler"] != "reverse_proxy" {
+		t.Fatalf("handler order: got %v", handlers)
+	}
+	response := headers["response"].(map[string]interface{})
+	value := response["set"].(map[string]interface{})["Strict-Transport-Security"].([]interface{})
+	if response["deferred"] != true || value[0] != HSTSHeaderValue {
+		t.Errorf("response: got %v", response)
+	}
+}
+
+func TestAddRouteWithoutHSTS(t *testing.T) {
+	handlers := addRouteHandlers(t, false)
+	if len(handlers) != 1 || handlers[0].(map[string]interface{})["handler"] != "reverse_proxy" {
+		t.Errorf("handlers: got %v, want only reverse_proxy", handlers)
+	}
+}
+
+func TestParseHSTSSetting(t *testing.T) {
+	for setting, want := range map[string]bool{"": true, "on": true, "off": false} {
+		if got, err := ParseHSTSSetting(setting); err != nil || got != want {
+			t.Errorf("ParseHSTSSetting(%q) = %v, %v; want %v, nil", setting, got, err, want)
+		}
+	}
+	if _, err := ParseHSTSSetting("maybe"); err == nil {
+		t.Error("ParseHSTSSetting(\"maybe\") = nil error, want error")
+	}
+}
+
 func TestAddRouteNonWebApp(t *testing.T) {
 	client := NewClient("http://localhost:2019")
 	app := apps.App{

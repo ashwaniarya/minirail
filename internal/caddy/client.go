@@ -17,12 +17,25 @@ import (
 const (
 	DefaultAdminURL = "http://localhost:2019"
 	ConfigPath      = "/config/apps/http/servers/srv0/routes"
+
+	HSTSHeaderValue = "max-age=31536000"
 )
+
+func ParseHSTSSetting(setting string) (bool, error) {
+	switch setting {
+	case "", "on":
+		return true, nil
+	case "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid APP_HSTS %q: use on or off", setting)
+}
 
 // Client manages Caddy reverse proxy configuration via the admin API.
 type Client struct {
 	BaseURL    string
 	HTTPClient *http.Client
+	HSTS       bool
 
 	routesMu sync.Mutex
 }
@@ -49,6 +62,33 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 
 	hosts := append([]string{apps.Host(app.Name, domain)}, app.Hosts...)
 
+	handlers := []map[string]interface{}{}
+	if c.HSTS {
+		handlers = append(handlers, map[string]interface{}{
+			"handler": "headers",
+			"response": map[string]interface{}{
+				"deferred": true,
+				"set":      map[string][]string{"Strict-Transport-Security": {HSTSHeaderValue}},
+			},
+		})
+	}
+	handlers = append(handlers, map[string]interface{}{
+		"handler": "reverse_proxy",
+		"upstreams": []map[string]interface{}{
+			{
+				"dial": fmt.Sprintf("%s:%d", containerName, port),
+			},
+		},
+		"headers": map[string]interface{}{
+			"request": map[string]interface{}{
+				"set": map[string][]string{
+					"X-Forwarded-Host": {"{http.request.host}"},
+					"X-Real-IP":        {"{http.request.remote.host}"},
+				},
+			},
+		},
+	})
+
 	route := map[string]interface{}{
 		"@id":      fmt.Sprintf("minirail-%s", app.Name),
 		"terminal": true,
@@ -57,24 +97,7 @@ func (c *Client) AddRoute(ctx context.Context, app apps.App, domain string, cont
 				"host": hosts,
 			},
 		},
-		"handle": []map[string]interface{}{
-			{
-				"handler": "reverse_proxy",
-				"upstreams": []map[string]interface{}{
-					{
-						"dial": fmt.Sprintf("%s:%d", containerName, port),
-					},
-				},
-				"headers": map[string]interface{}{
-					"request": map[string]interface{}{
-						"set": map[string][]string{
-							"X-Forwarded-Host": {"{http.request.host}"},
-							"X-Real-IP":        {"{http.request.remote.host}"},
-						},
-					},
-				},
-			},
-		},
+		"handle": handlers,
 	}
 
 	c.routesMu.Lock()
