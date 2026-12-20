@@ -583,3 +583,34 @@ func TestRemoveKeepsTheAppWhenContainerOrRouteRemovalFails(t *testing.T) {
 		t.Error("app record kept after a clean removal")
 	}
 }
+
+func TestSaveResourcesStoresAValidProjectOnly(t *testing.T) {
+	store, err := storage.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveApp(apps.App{Name: "site", Repo: "https://github.com/o/r", Branch: "main", Root: ".", Type: apps.Web, Port: 80, Replicas: 1}); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: store, Config: apps.Config{Domain: "example.com"}}
+	saveProject := func(project string) int {
+		request := httptest.NewRequest("POST", "/apps/site/resources", strings.NewReader("memory=&volumes=&project="+project))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.SetPathValue("name", "site")
+		recorder := httptest.NewRecorder()
+		server.saveResourcesHandler(recorder, request)
+		return recorder.Code
+	}
+	if code := saveProject("+shop+"); code != http.StatusSeeOther {
+		t.Fatalf("valid project: status %d", code)
+	}
+	if saved, _ := store.GetApp("site"); saved.Project != "shop" {
+		t.Fatalf("project = %q, want shop", saved.Project)
+	}
+	if code := saveProject("..%2Fminirail"); code != http.StatusBadRequest {
+		t.Fatalf("invalid project: status %d, want 400", code)
+	}
+	if saved, _ := store.GetApp("site"); saved.Project != "shop" {
+		t.Fatalf("invalid project overwrote the stored one: %q", saved.Project)
+	}
+}

@@ -15,8 +15,9 @@
 <form method="post" action="/apps/{{.App.Name}}/resources">
 <p><label>Memory <input name="memory" size="8" value="{{.App.Memory}}" placeholder="512m"></label>
 <label>Volumes <input name="volumes" size="40" value="{{range $i, $v := .App.Volumes}}{{if $i}}, {{end}}{{$v}}{{end}}" placeholder="data:/data"></label>
+<label>Project <input name="project" size="20" value="{{.App.Project}}" placeholder="{{.App.Name}}"></label>
 <button>Save resources</button></p>
-<p>Applies on the next deploy or environment save. Volumes are kept when the app is deleted.</p>
+<p>Applies on the next deploy or environment save. Volumes are kept when the app is deleted. Apps in the same project reach each other by container name, such as minirail-{{.App.Name}}-{{.App.Type}}.</p>
 </form>
 
 <h2>Environment</h2>
