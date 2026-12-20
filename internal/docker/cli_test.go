@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -395,4 +396,122 @@ func TestContainerRunArgsMemoryAndVolumes(t *testing.T) {
 	if args[len(args)-1] != "minirail/bot:abc" {
 		t.Fatal("image must stay last")
 	}
+}
+
+func TestAppNetworkFollowsProject(t *testing.T) {
+	if got := appNetwork(apps.App{Name: "api"}); got != "minirail-net-api" {
+		t.Errorf("no project: network = %q, want minirail-net-api", got)
+	}
+	app := apps.App{Name: "api", Project: "shop", Type: apps.Web, Port: 8080}
+	if got := appNetwork(app); got != "minirail-net-shop" {
+		t.Errorf("project shop: network = %q, want minirail-net-shop", got)
+	}
+	args := (&CLI{}).containerRunArgs(app, "minirail/api:abc", "abc", nil, "")
+	if got := flagValue(args, "--network"); got != "minirail-net-shop" {
+		t.Errorf("--network = %q, want minirail-net-shop", got)
+	}
+	if got := flagValue(args, "--name"); got != "minirail-api-web" {
+		t.Errorf("--name = %q, container names must not change with the project", got)
+	}
+}
+
+// fakeDocker answers docker ps from psListing and records every other docker call.
+func fakeDocker(t *testing.T, psListing func(args string) string) *[]string {
+	t.Helper()
+	var calls []string
+	original := dockerExec
+	t.Cleanup(func() { dockerExec = original })
+	dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if args[0] == "ps" {
+			switch {
+			case strings.Contains(joined, "service=caddy"):
+				return []byte("minirail-caddy\t"), nil
+			case strings.Contains(joined, "service=postgres"):
+				return []byte("minirail-postgres\t"), nil
+			}
+			return []byte(psListing(joined)), nil
+		}
+		calls = append(calls, joined)
+		return []byte("newid\n"), nil
+	}
+	return &calls
+}
+
+func assertCalls(t *testing.T, calls []string, want, notWant []string) {
+	t.Helper()
+	for _, call := range want {
+		if !slices.Contains(calls, call) {
+			t.Errorf("missing docker call %q in %q", call, calls)
+		}
+	}
+	for _, call := range notWant {
+		if slices.Contains(calls, call) {
+			t.Errorf("unexpected docker call %q in %q", call, calls)
+		}
+	}
+}
+
+func TestDeleteKeepsProjectNetworkOtherAppsUse(t *testing.T) {
+	calls := fakeDocker(t, func(args string) string {
+		switch {
+		case strings.Contains(args, "label=minirail.app=api"):
+			return "c1\tminirail-net-shop"
+		case strings.Contains(args, "network=minirail-net-shop"):
+			return "web\tfalse"
+		}
+		return ""
+	})
+	if err := (&CLI{}).DeleteAllAppContainers(context.Background(), "api"); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, *calls,
+		[]string{"rm -f c1", "network disconnect minirail-net-shop minirail-postgres", "network rm minirail-net-api"},
+		[]string{"network rm minirail-net-shop", "network disconnect -f minirail-net-shop minirail-caddy"},
+	)
+
+	calls = fakeDocker(t, func(args string) string {
+		if strings.Contains(args, "label=minirail.app=api") {
+			return "c1\tminirail-net-shop"
+		}
+		return ""
+	})
+	if err := (&CLI{}).DeleteAllAppContainers(context.Background(), "api"); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, *calls, []string{"network disconnect -f minirail-net-shop minirail-caddy", "network rm minirail-net-shop"}, nil)
+}
+
+func TestCreateContainerJoinsPostgresWhenAnyProjectAppNeedsIt(t *testing.T) {
+	app := apps.App{Name: "web", Project: "shop", Type: apps.Web, Port: 8080}
+	joinPostgres := "network connect --alias postgres minirail-net-shop minirail-postgres"
+	leavePostgres := "network disconnect minirail-net-shop minirail-postgres"
+
+	calls := fakeDocker(t, func(args string) string { return "web\ttrue\napi\ttrue" })
+	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, *calls, []string{"network connect minirail-net-shop minirail-caddy", joinPostgres}, []string{leavePostgres})
+
+	calls = fakeDocker(t, func(args string) string { return "web\ttrue\napi\tfalse" })
+	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, *calls, []string{leavePostgres}, []string{joinPostgres})
+}
+
+func TestReconnectPlatformJoinsEachProjectNetwork(t *testing.T) {
+	calls := fakeDocker(t, func(args string) string {
+		return "minirail-net-shop\ttrue\nminirail-net-shop\tfalse\nminirail-net-blog\tfalse\nminirail\ttrue"
+	})
+	(&CLI{}).reconnectPlatform(context.Background())
+	assertCalls(t, *calls,
+		[]string{
+			"network connect minirail-net-shop minirail-caddy",
+			"network connect --alias postgres minirail-net-shop minirail-postgres",
+			"network connect minirail-net-blog minirail-caddy",
+			"network disconnect minirail-net-blog minirail-postgres",
+		},
+		[]string{"network connect minirail minirail-caddy", "network disconnect minirail minirail-postgres"},
+	)
 }

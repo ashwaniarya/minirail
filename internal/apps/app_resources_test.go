@@ -2,6 +2,7 @@ package apps
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -42,5 +43,21 @@ func TestParseVolumesAndNames(t *testing.T) {
 	}
 	if VolumeName("bot", "data") != "minirail-bot-data" {
 		t.Fatal("VolumeName")
+	}
+}
+
+func TestValidateProjectUsesAppNameRules(t *testing.T) {
+	base := App{Name: "x", Repo: "https://github.com/o/r", Branch: "main", Type: Web, Port: 8080, Root: ".", Replicas: 1}
+	for _, good := range []string{"", "shop", "angel-2"} {
+		base.Project = good
+		if err := base.Validate(); err != nil {
+			t.Errorf("project %q rejected: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"Shop", "2shop", "shop-", "a_b", "a b", "minirail", "console", "a/../b", strings.Repeat("a", 31)} {
+		base.Project = bad
+		if err := base.Validate(); err == nil {
+			t.Errorf("project %q should be rejected", bad)
+		}
 	}
 }

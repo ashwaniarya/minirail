@@ -49,6 +49,9 @@ type App struct {
 	// Volumes are persistent named Docker volumes, each "name:/path/in/container".
 	// The Docker volume is minirail-<app>-<name> and survives redeploys and app deletion.
 	Volumes []string `json:",omitempty"`
+	// Project names the private network the app shares with other apps of the same project.
+	// Empty means the app's own name, so the app sits alone on its network.
+	Project string `json:",omitempty"`
 }
 
 var (
@@ -80,6 +83,8 @@ func (a App) Validate() error {
 		return errors.New("name must be 1-30 lowercase letters, digits or dashes, starting with a letter and ending with a letter or digit")
 	case slices.Contains(reservedNames, a.Name):
 		return fmt.Errorf("name %q is reserved", a.Name)
+	case a.Project != "" && (len(a.Project) > 30 || !namePattern.MatchString(a.Project) || slices.Contains(reservedNames, a.Project)):
+		return errors.New("project must follow the app name rules: 1-30 lowercase letters, digits or dashes, starting with a letter and ending with a letter or digit")
 	case !repoPattern.MatchString(a.Repo):
 		return errors.New("repo must look like https://github.com/<owner>/<repo>")
 	case len(a.Branch) > 100 || !branchPattern.MatchString(a.Branch) || strings.Contains(a.Branch, "..") || strings.HasPrefix(a.Branch, "-"):
@@ -262,6 +267,7 @@ func (a App) ToConfigMap(namespace string) *corev1.ConfigMap {
 			"postgres":     strconv.FormatBool(a.Postgres),
 			"valkey":       strconv.FormatBool(a.Valkey),
 			"deployed-sha": a.DeployedSHA,
+			"project":      a.Project,
 		},
 	}
 }
@@ -285,6 +291,7 @@ func FromConfigMap(configMap *corev1.ConfigMap) (App, error) {
 		Postgres:    data["postgres"] == "true",
 		Valkey:      data["valkey"] == "true",
 		DeployedSHA: data["deployed-sha"],
+		Project:     data["project"],
 	}, nil
 }
 

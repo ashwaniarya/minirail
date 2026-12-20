@@ -2,6 +2,7 @@ package docker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -23,8 +24,9 @@ const (
 	LabelSHA       = "minirail.sha"
 	LabelPostgres  = "minirail.postgres"
 	// NetworkName is the platform network. Caddy and Postgres live on it;
-	// each app gets its own network (appNetwork) so tenants cannot reach each other.
-	NetworkName = "minirail"
+	// each project gets its own network (appNetwork) so projects cannot reach each other.
+	NetworkName      = "minirail"
+	appNetworkPrefix = "minirail-net-"
 	// DefaultCPULimit is one CPU. 0.1 starves a real app on a small VPS.
 	// APP_CPU_LIMIT overrides it (Docker's --cpus value, for example "0.5" or "2").
 	DefaultCPULimit = "1"
@@ -87,8 +89,8 @@ func NewCLI(registry, registryUser, registryPass, pgURL string, usePublishedPort
 	return cli, nil
 }
 
-func appNetwork(appName string) string {
-	return "minirail-net-" + appName
+func appNetwork(app apps.App) string {
+	return appNetworkPrefix + cmp.Or(app.Project, app.Name)
 }
 
 var dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
@@ -152,10 +154,9 @@ func networkConnect(ctx context.Context, network, container string, options ...s
 	return nil
 }
 
-// connectPlatform joins Caddy to the app network, and Postgres only when the
-// app has a platform database.
-func connectPlatform(ctx context.Context, appName string, needsPostgres bool) error {
-	network := appNetwork(appName)
+// connectPlatform joins Caddy to a project network, and Postgres only when an
+// app in the project has a platform database.
+func connectPlatform(ctx context.Context, network string, needsPostgres bool) error {
 	caddy := platformContainer(ctx, "caddy")
 	if caddy == "" {
 		return fmt.Errorf("no caddy container on network %s", NetworkName)
@@ -176,20 +177,56 @@ func connectPlatform(ctx context.Context, appName string, needsPostgres bool) er
 	return networkConnect(ctx, network, postgres, "--alias", pg.AppNetworkHost)
 }
 
-// reconnectPlatform restores app network links at startup. Recreating the
+// otherAppsOnNetwork reports whether containers of apps other than appName sit
+// on the network, and whether any of them has a platform database.
+func otherAppsOnNetwork(ctx context.Context, network, appName string) (othersRemain, othersNeedPostgres bool, err error) {
+	listing, err := runDocker(ctx, "ps", "-a",
+		"--filter", "network="+network,
+		"--filter", fmt.Sprintf("label=%s=true", LabelManagedBy),
+		"--format", fmt.Sprintf(`{{.Label "%s"}}\t{{.Label "%s"}}`, LabelApp, LabelPostgres),
+	)
+	if err != nil {
+		return false, false, err
+	}
+	for _, line := range strings.Split(listing, "\n") {
+		otherApp, postgres, _ := strings.Cut(line, "\t")
+		if otherApp == "" || otherApp == appName {
+			continue
+		}
+		othersRemain = true
+		othersNeedPostgres = othersNeedPostgres || postgres == "true"
+	}
+	return othersRemain, othersNeedPostgres, nil
+}
+
+// projectNetworks picks the project networks out of a docker ps .Networks
+// value, skipping the platform network that pre-project containers sit on.
+func projectNetworks(networks string) []string {
+	var found []string
+	for _, network := range strings.Split(networks, ",") {
+		if strings.HasPrefix(network, appNetworkPrefix) {
+			found = append(found, network)
+		}
+	}
+	return found
+}
+
+// reconnectPlatform restores project network links at startup. Recreating the
 // Caddy or Postgres container (compose up) drops every link made by hand.
 func (c *CLI) reconnectPlatform(ctx context.Context) {
 	listing, _ := runDocker(ctx, "ps", "-a",
 		"--filter", fmt.Sprintf("label=%s=true", LabelManagedBy),
-		"--format", fmt.Sprintf(`{{.Label "%s"}}\t{{.Label "%s"}}`, LabelApp, LabelPostgres),
+		"--format", fmt.Sprintf(`{{.Networks}}\t{{.Label "%s"}}`, LabelPostgres),
 	)
+	needsPostgres := map[string]bool{}
 	for _, line := range strings.Split(listing, "\n") {
-		appName, needsPostgres, _ := strings.Cut(line, "\t")
-		if appName == "" {
-			continue
+		networks, postgres, _ := strings.Cut(line, "\t")
+		for _, network := range projectNetworks(networks) {
+			needsPostgres[network] = needsPostgres[network] || postgres == "true"
 		}
-		// Best effort: containers from before per-app networks have no network to join.
-		connectPlatform(ctx, appName, needsPostgres == "true")
+	}
+	for network, postgres := range needsPostgres {
+		connectPlatform(ctx, network, postgres) // best effort at startup
 	}
 }
 
@@ -239,10 +276,15 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 		}
 	}
 
-	if err := ensureNetwork(ctx, appNetwork(app.Name)); err != nil {
+	network := appNetwork(app)
+	if err := ensureNetwork(ctx, network); err != nil {
 		return "", err
 	}
-	if err := connectPlatform(ctx, app.Name, hasPlatformDatabase(env)); err != nil {
+	_, othersNeedPostgres, err := otherAppsOnNetwork(ctx, network, app.Name)
+	if err != nil {
+		return "", err
+	}
+	if err := connectPlatform(ctx, network, hasPlatformDatabase(env) || othersNeedPostgres); err != nil {
 		return "", err
 	}
 
@@ -285,11 +327,8 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 
 // RemoveContainer stops and removes a container.
 func (c *CLI) RemoveContainer(ctx context.Context, containerID string) error {
-	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerID)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("docker rm: %w: %s", err, output)
-	}
-	return nil
+	_, err := runDocker(ctx, "rm", "-f", containerID)
+	return err
 }
 
 // ContainerSnapshot is the dashboard view of one app container.
@@ -367,28 +406,55 @@ func (c *CLI) GetContainerLogs(ctx context.Context, containerID string, follow b
 	return output, nil
 }
 
-// DeleteAllAppContainers removes all containers for an app and its network.
+// DeleteAllAppContainers removes all containers for an app, and each of its
+// networks that no other app's container still uses.
 func (c *CLI) DeleteAllAppContainers(ctx context.Context, appName string) error {
-	containers, err := c.ListAppContainers(ctx, appName)
+	listing, err := runDocker(ctx, "ps", "-a",
+		"--filter", fmt.Sprintf("label=%s=true", LabelManagedBy),
+		"--filter", fmt.Sprintf("label=%s=%s", LabelApp, appName),
+		"--format", `{{.ID}}\t{{.Networks}}`,
+	)
 	if err != nil {
 		return err
 	}
 
-	for _, containerID := range containers {
+	// The app's own network can outlive a move to another project.
+	networks := []string{appNetwork(apps.App{Name: appName})}
+	for _, line := range strings.Split(listing, "\n") {
+		containerID, attached, _ := strings.Cut(line, "\t")
+		if containerID == "" {
+			continue
+		}
 		if err := c.RemoveContainer(ctx, containerID); err != nil {
 			return err
 		}
-	}
-
-	network := appNetwork(appName)
-	for _, service := range []string{"caddy", "postgres"} {
-		if container := platformContainer(ctx, service); container != "" {
-			runDocker(ctx, "network", "disconnect", "-f", network, container) // Ignore error if not connected
+		for _, network := range projectNetworks(attached) {
+			if !slices.Contains(networks, network) {
+				networks = append(networks, network)
+			}
 		}
 	}
-	// An app created before per-app networks has none to remove.
-	if _, err := runDocker(ctx, "network", "rm", network); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such network") && !strings.Contains(err.Error(), "not found") {
-		return err
+
+	for _, network := range networks {
+		othersRemain, othersNeedPostgres, err := otherAppsOnNetwork(ctx, network, appName)
+		if err != nil {
+			return err
+		}
+		if othersRemain {
+			if err := connectPlatform(ctx, network, othersNeedPostgres); err != nil {
+				return err
+			}
+			continue
+		}
+		for _, service := range []string{"caddy", "postgres"} {
+			if container := platformContainer(ctx, service); container != "" {
+				runDocker(ctx, "network", "disconnect", "-f", network, container) // Ignore error if not connected
+			}
+		}
+		// An app created before per-app networks has none to remove.
+		if _, err := runDocker(ctx, "network", "rm", network); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such network") && !strings.Contains(err.Error(), "not found") {
+			return err
+		}
 	}
 
 	return nil
@@ -444,7 +510,7 @@ func (c *CLI) containerRunArgs(app apps.App, imageRef, deployedSHA string, env m
 	args := []string{
 		"run", "-d",
 		"--name", name,
-		"--network", appNetwork(app.Name),
+		"--network", appNetwork(app),
 		"--restart", "unless-stopped",
 		"--memory", memory,
 		"--cpus", cpu,
