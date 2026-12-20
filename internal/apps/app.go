@@ -50,7 +50,7 @@ type App struct {
 	// The Docker volume is minirail-<app>-<name> and survives redeploys and app deletion.
 	Volumes []string `json:",omitempty"`
 	// Project names the private network the app shares with other apps of the same project.
-	// Empty means the app's own name, so the app sits alone on its network.
+	// Empty means the app sits alone on its own network. App and project networks never collide.
 	Project string `json:",omitempty"`
 }
 

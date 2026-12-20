@@ -2,7 +2,6 @@ package docker
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -89,8 +88,13 @@ func NewCLI(registry, registryUser, registryPass, pgURL string, usePublishedPort
 	return cli, nil
 }
 
+// appNetwork keeps solo apps on minirail-net-<app>. Project networks carry an
+// underscore, which app names cannot hold, so app "x" and project "x" never share one.
 func appNetwork(app apps.App) string {
-	return appNetworkPrefix + cmp.Or(app.Project, app.Name)
+	if app.Project != "" {
+		return appNetworkPrefix + "project_" + app.Project
+	}
+	return appNetworkPrefix + app.Name
 }
 
 var dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
@@ -276,6 +280,7 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 		}
 	}
 
+	// shortcut: per-app locks; peers in one project can race on shared network setup, add a per-project lock if deploys collide
 	network := appNetwork(app)
 	if err := ensureNetwork(ctx, network); err != nil {
 		return "", err
@@ -315,12 +320,22 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 	}
 	containerID := strings.TrimSpace(string(output))
 
+	previousNetworks, _ := runDocker(ctx, "ps", "-a",
+		"--filter", fmt.Sprintf("label=%s=true", LabelManagedBy),
+		"--filter", fmt.Sprintf("label=%s=%s", LabelApp, app.Name),
+		"--format", "{{.Networks}}",
+	)
 	runDocker(ctx, "rm", "-f", containerName) // absent on first deploy
 	if _, err := runDocker(ctx, "rename", pendingName, containerName); err != nil {
 		return "", err
 	}
 	if _, err := runDocker(ctx, "start", containerName); err != nil {
 		return "", err
+	}
+	for _, previous := range projectNetworks(strings.ReplaceAll(previousNetworks, "\n", ",")) {
+		if previous != network {
+			releaseNetwork(ctx, previous, app.Name) // best effort: the new container already serves
+		}
 	}
 	return containerID, nil
 }
@@ -436,27 +451,33 @@ func (c *CLI) DeleteAllAppContainers(ctx context.Context, appName string) error 
 	}
 
 	for _, network := range networks {
-		othersRemain, othersNeedPostgres, err := otherAppsOnNetwork(ctx, network, appName)
-		if err != nil {
-			return err
-		}
-		if othersRemain {
-			if err := connectPlatform(ctx, network, othersNeedPostgres); err != nil {
-				return err
-			}
-			continue
-		}
-		for _, service := range []string{"caddy", "postgres"} {
-			if container := platformContainer(ctx, service); container != "" {
-				runDocker(ctx, "network", "disconnect", "-f", network, container) // Ignore error if not connected
-			}
-		}
-		// An app created before per-app networks has none to remove.
-		if _, err := runDocker(ctx, "network", "rm", network); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such network") && !strings.Contains(err.Error(), "not found") {
+		if err := releaseNetwork(ctx, network, appName); err != nil {
 			return err
 		}
 	}
 
+	return nil
+}
+
+// releaseNetwork is called once appName has left the network: remaining apps
+// keep the platform links they need, and an emptied network is removed.
+func releaseNetwork(ctx context.Context, network, appName string) error {
+	othersRemain, othersNeedPostgres, err := otherAppsOnNetwork(ctx, network, appName)
+	if err != nil {
+		return err
+	}
+	if othersRemain {
+		return connectPlatform(ctx, network, othersNeedPostgres)
+	}
+	for _, service := range []string{"caddy", "postgres"} {
+		if container := platformContainer(ctx, service); container != "" {
+			runDocker(ctx, "network", "disconnect", "-f", network, container) // Ignore error if not connected
+		}
+	}
+	// An app created before per-app networks has none to remove.
+	if _, err := runDocker(ctx, "network", "rm", network); err != nil && !strings.Contains(strings.ToLower(err.Error()), "no such network") && !strings.Contains(err.Error(), "not found") {
+		return err
+	}
 	return nil
 }
 
