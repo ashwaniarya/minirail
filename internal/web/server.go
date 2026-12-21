@@ -693,7 +693,7 @@ func (s *Server) saveHosts(app apps.App, hosts []string) (apps.App, error) {
 	return app, s.Store.SaveApp(app)
 }
 
-// saveResourcesHandler stores an app's memory limit and volumes. They apply on
+// saveResourcesHandler stores an app's memory limit, volumes and project. They apply on
 // the next Deploy or Environment save, which recreate the container.
 func (s *Server) saveResourcesHandler(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
@@ -711,6 +711,7 @@ func (s *Server) saveResourcesHandler(w http.ResponseWriter, r *http.Request) {
 	defer unlock()
 	app.Memory = strings.ToLower(strings.TrimSpace(r.PostFormValue("memory")))
 	app.Volumes = apps.ParseVolumes(r.PostFormValue("volumes"))
+	app.Project = strings.TrimSpace(r.PostFormValue("project"))
 	if err := s.saveResources(app); err != nil {
 		fail(w, err)
 		return

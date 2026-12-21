@@ -119,6 +119,7 @@ func TestTemplateRendering(t *testing.T) {
 			Type:        apps.Web,
 			Port:        8080,
 			DeployedSHA: "abc123",
+			Project:     "shop",
 		}
 		if err := store.SaveApp(app); err != nil {
 			t.Fatal(err)
@@ -144,6 +145,9 @@ func TestTemplateRendering(t *testing.T) {
 		}
 		if !strings.Contains(body, "Deploy") {
 			t.Error("Expected Deploy button in detail page")
+		}
+		if !strings.Contains(body, `name="project" size="20" value="shop"`) {
+			t.Error("Expected the project input to show the stored project")
 		}
 	})
 }
