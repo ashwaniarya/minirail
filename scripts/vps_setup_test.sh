@@ -44,6 +44,9 @@ fi
 if ! grep -q 'DOCKER_CONFIG=/var/lib/minirail/docker' "$root/bootstrap/minirail.service"; then
     fail "systemd unit does not set DOCKER_CONFIG"
 fi
+for setting in KillMode=mixed TimeoutStopSec=2min; do
+    grep -qx "$setting" "$root/bootstrap/minirail.service" || fail "systemd unit can cut a container restart short: no $setting"
+done
 
 unit_text="$(declare -f install_firewall_service)"
 grep -qF 'Before=docker.service fail2ban.service' <<<"$unit_text" || fail "firewall unit not ordered Before docker and fail2ban"

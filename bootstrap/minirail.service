@@ -15,6 +15,9 @@ Environment=DOCKER_CONFIG=/var/lib/minirail/docker
 ExecStart=/opt/minirail/bin/minirail
 Restart=always
 RestartSec=5s
+# minirail finishes a running container restart before it exits. That takes up to 90 seconds and still needs its docker child.
+KillMode=mixed
+TimeoutStopSec=2min
 
 NoNewPrivileges=true
 PrivateTmp=true

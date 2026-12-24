@@ -115,6 +115,15 @@ func TestWithVolumesForNamesEveryNewPath(t *testing.T) {
 	}
 }
 
+func TestWithSavedVolumesForPutsBackOnlyNeededPaths(t *testing.T) {
+	saved := []string{"data:/data/", "logs:/logs", "cache:/cache"}
+	app := App{Name: "x", Volumes: []string{"fresh:/cache/"}}
+	got := app.WithSavedVolumesFor([]string{"/data", "/cache", "/never-saved"}, saved)
+	if want := []string{"fresh:/cache/", "data:/data/"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestVolumesOfOtherAppsAreNotReused(t *testing.T) {
 	existing := []App{{Name: "shop", Volumes: []string{"db-data:/data"}}}
 

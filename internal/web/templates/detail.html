@@ -11,7 +11,10 @@
 <button>Save hostnames</button>
 </form>{{end}}
 
+<fieldset {{if .VolumesPending}}disabled{{end}}>
 <h2>Resources</h2>
+{{if .VolumesPending}}<p>The app is being deployed or restarted. This page reloads until that ends, then shows the current volumes.</p>{{end}}
+{{if .VolumesKept}}<p class="error">The image keeps data in a volume your list left out, so that volume was kept. To use another one, change the name before the colon.</p>{{end}}
 <form method="post" action="/apps/{{.App.Name}}/resources">
 <p><label>Memory <input name="memory" size="8" value="{{.App.Memory}}" placeholder="512m"></label>
 <label>Volumes <input name="volumes" size="40" value="{{range $i, $v := .App.Volumes}}{{if $i}}, {{end}}{{$v}}{{end}}" placeholder="data:/data"></label>
@@ -25,6 +28,7 @@
 <textarea name="env" rows="8" placeholder="KEY=value">{{.Env}}</textarea>
 <button>Save and restart</button>
 </form>
+</fieldset>
 
 <h2>Databases</h2>
 {{if .App.Postgres}}<p>Postgres attached (DATABASE_URL).</p>{{else if .CanPostgres}}<form method="post" action="/apps/{{.App.Name}}/attach/postgres"><button>Attach Postgres</button></form>{{end}}

@@ -91,6 +91,7 @@ type Server struct {
 	deployQueue       deployQueue
 	ResolveBranchHead func(ctx context.Context, repo, branch string) (string, error)
 	appsMu            sync.Mutex
+	restarts          sync.RWMutex // read-locked by every running container start
 }
 
 type keyedMutex struct {
@@ -119,6 +120,12 @@ func (k *keyedMutex) lock(ctx context.Context, key string) (unlock func(), err e
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func (k *keyedMutex) isHeld(key string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.locks[key]) > 0
 }
 
 type pendingDeploy struct{ cancel context.CancelFunc }
@@ -515,6 +522,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) detail(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	restarting := s.appLocks.isHeld(name)
 	app, err := s.Store.GetApp(name)
 	if err != nil {
 		fail(w, err)
@@ -534,13 +542,19 @@ func (s *Server) detail(w http.ResponseWriter, r *http.Request) {
 		containers = nil
 	}
 
+	volumesPending := app.Image != "" && restarting
+	if volumesPending {
+		w.Header().Set("Refresh", "3")
+	}
 	render(w, r, http.StatusOK, page("detail"), map[string]interface{}{
-		"App":        app,
-		"Env":        apps.FormatEnv(env),
-		"URL":        s.appURL(app),
-		"Builds":     builds,
-		"Containers": containers,
-		"WebhookURL": fmt.Sprintf("%s://%s/webhook/github", s.Config.Scheme, "console."+s.Config.Domain),
+		"App":            app,
+		"Env":            apps.FormatEnv(env),
+		"URL":            s.appURL(app),
+		"Builds":         builds,
+		"Containers":     containers,
+		"WebhookURL":     fmt.Sprintf("%s://%s/webhook/github", s.Config.Scheme, "console."+s.Config.Domain),
+		"VolumesPending": volumesPending,
+		"VolumesKept":    r.URL.Query().Get("volumes") == "kept",
 	})
 }
 
@@ -604,8 +618,7 @@ func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
 
 	// Create a one-off container for the cron job
 	// This is a simplified version - in production you'd want to track this better
-	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env)
-	if err != nil {
+	if err := s.startContainer(ctx, app, imageRef, app.DeployedSHA, env); err != nil {
 		return fmt.Errorf("run cron now: %w", err)
 	}
 
@@ -639,7 +652,7 @@ func (s *Server) saveEnvHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if app.DeployedSHA != "" {
 		imageRef := build.DeployedImageRef(s.Config.Registry, app, app.DeployedSHA)
-		if _, err := s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env); err != nil {
+		if err := s.startContainer(ctx, app, imageRef, app.DeployedSHA, env); err != nil {
 			fail(w, fmt.Errorf("restart app with new environment: %w", err))
 			return
 		}
@@ -708,13 +721,28 @@ func (s *Server) saveResourcesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlock()
 	app.Memory = strings.ToLower(strings.TrimSpace(r.PostFormValue("memory")))
-	app.Volumes = apps.ParseVolumes(r.PostFormValue("volumes"))
 	app.Project = strings.TrimSpace(r.PostFormValue("project"))
+	savedVolumes, typedVolumes := app.Volumes, apps.ParseVolumes(r.PostFormValue("volumes"))
+	app.Volumes = typedVolumes
+	if app.Image != "" && app.DeployedSHA != "" && !slices.Equal(typedVolumes, savedVolumes) {
+		imageRef := build.DeployedImageRef(s.Config.Registry, app, app.DeployedSHA)
+		declaredPaths, err := s.DockerCLI.ImageVolumes(ctx, imageRef)
+		if err != nil {
+			fail(w, fmt.Errorf("check which volumes the image needs: %w", err))
+			return
+		}
+		// A page opened before the first pull lists no volumes, so a missing one is no wish to drop its data.
+		app.Volumes = app.WithSavedVolumesFor(declaredPaths, savedVolumes)
+	}
 	if err := s.saveResources(app); err != nil {
 		fail(w, err)
 		return
 	}
-	http.Redirect(w, r, "/apps/"+name, http.StatusSeeOther)
+	location := "/apps/" + name
+	if len(app.Volumes) > len(typedVolumes) {
+		location += "?volumes=kept"
+	}
+	http.Redirect(w, r, location, http.StatusSeeOther)
 }
 
 func (s *Server) saveResources(app apps.App) error {
@@ -794,24 +822,46 @@ func (s *Server) deployPulledImage(appName string) {
 	log.Printf("Pulling image %s for %s", app.Image, app.Name)
 	startedAt := time.Now()
 	digest, err := s.DockerCLI.PullImage(ctx, app.Image)
-	imageRef := build.DeployedImageRef(s.Config.Registry, app, digest)
 	if err == nil {
-		app, err = s.saveImageVolumes(ctx, app, imageRef)
+		err = s.deployImage(ctx, app, build.DeployedImageRef(s.Config.Registry, app, digest), digest)
 	}
-	s.Builder.RecordPull(app.Name, digest, startedAt, err)
-	if err != nil {
-		log.Printf("Failed to pull image for %s: %v", app.Name, err)
-		return
-	}
-	if err := s.deployImage(ctx, app, imageRef, digest); err != nil {
-		log.Printf("Deploy failed: %v", err)
+	if failure := s.Builder.RecordImageDeploy(app.Name, digest, startedAt, err); failure != "" {
+		log.Printf("Deploy of %s failed: %s", app.Name, failure)
 		return
 	}
 	log.Printf("Deploy succeeded for %s", app.Name)
 }
 
-// saveImageVolumes names every volume the image declares. Docker would give an unnamed one
-// a new, empty volume on each deploy.
+// startContainer is the only caller of CreateContainer: Docker gives a declared volume
+// without a saved name a new, empty one on each start.
+func (s *Server) startContainer(ctx context.Context, app apps.App, imageRef, sha string, env map[string]string) error {
+	s.restarts.RLock()
+	defer s.restarts.RUnlock()
+	if app.Image != "" {
+		var err error
+		if app, err = s.saveImageVolumes(ctx, app, imageRef); err != nil {
+			return fmt.Errorf("name the image volumes: %w", err)
+		}
+	}
+	if _, err := s.DockerCLI.CreateContainer(ctx, app, imageRef, sha, env); err != nil {
+		return err
+	}
+	s.appsMu.Lock()
+	defer s.appsMu.Unlock()
+	current, err := s.Store.GetApp(app.Name)
+	if err != nil {
+		return fmt.Errorf("reload app: %w", err)
+	}
+	current.DeployedSHA = sha
+	return s.Store.SaveApp(current)
+}
+
+// FinishRestarts waits for the container starts that are running and holds back new ones for
+// good. An app is down between its stop and its start, so minirail may only exit after this.
+func (s *Server) FinishRestarts() {
+	s.restarts.Lock()
+}
+
 func (s *Server) saveImageVolumes(ctx context.Context, app apps.App, imageRef string) (apps.App, error) {
 	declaredPaths, err := s.DockerCLI.ImageVolumes(ctx, imageRef)
 	if err != nil {
@@ -895,8 +945,7 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 
 	// Create/update container
 	log.Printf("Creating container for %s", app.Name)
-	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, sha, env)
-	if err != nil {
+	if err := s.startContainer(ctx, app, imageRef, sha, env); err != nil {
 		return fmt.Errorf("create container: %w", err)
 	}
 
@@ -913,18 +962,7 @@ func (s *Server) deployImage(ctx context.Context, app apps.App, imageRef, sha st
 		}
 	}
 
-	s.appsMu.Lock()
-	defer s.appsMu.Unlock()
-	current, err := s.Store.GetApp(app.Name)
-	if err != nil {
-		return fmt.Errorf("reload app: %w", err)
-	}
-	previousSHA := current.DeployedSHA
-	current.DeployedSHA = sha
-	if err := s.Store.SaveApp(current); err != nil {
-		return err
-	}
-	if err := s.DockerCLI.PruneAppImages(ctx, current, imageRef, previousSHA); err != nil {
+	if err := s.DockerCLI.PruneAppImages(ctx, app, imageRef, app.DeployedSHA); err != nil {
 		log.Printf("Warning: failed to prune old images for %s: %v", app.Name, err)
 	}
 	return nil
@@ -961,8 +999,7 @@ func (s *Server) attachPostgres(ctx context.Context, app apps.App) error {
 		return nil
 	}
 	imageRef := build.DeployedImageRef(s.Config.Registry, app, app.DeployedSHA)
-	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env)
-	if err != nil {
+	if err := s.startContainer(ctx, app, imageRef, app.DeployedSHA, env); err != nil {
 		return fmt.Errorf("restart app with DATABASE_URL: %w", err)
 	}
 	return nil
