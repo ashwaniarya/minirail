@@ -2,9 +2,16 @@ package build
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	"minirail/internal/apps"
+)
+
+var (
+	urlLoginPattern = regexp.MustCompile(`://[^/\s@]+@`)
+	urlQueryPattern = regexp.MustCompile(`(://[^\s?"']+)\?[^\s"']+`)
 )
 
 // localRegistry is not a real registry. Tagging images with it makes Docker
@@ -29,4 +36,32 @@ func DeployedImageRef(registry string, app apps.App, version string) string {
 	}
 	name, _, _ := strings.Cut(app.Image, "@")
 	return name + "@" + version
+}
+
+// RecordPull lists the pull of a ready-made image with the app's builds.
+func (b *Builder) RecordPull(appName, digest string, startedAt time.Time, pullErr error) {
+	record := &BuildRecord{
+		AppName:    appName,
+		SHA:        digest,
+		Status:     StatusSucceeded,
+		StartedAt:  startedAt,
+		FinishedAt: time.Now(),
+	}
+	if pullErr != nil {
+		record.Status = StatusFailed
+		record.Error = trimBuildLog(b.withoutCredentials(pullErr.Error()))
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.builds[buildKey(appName, digest)] = record
+	b.pruneBuilds(appName)
+}
+
+// withoutCredentials also cuts URL queries: registries redirect to signed download links.
+func (b *Builder) withoutCredentials(text string) string {
+	if b.RegistryPass != "" {
+		text = strings.ReplaceAll(text, b.RegistryPass, "[hidden]")
+	}
+	text = urlLoginPattern.ReplaceAllString(text, "://")
+	return urlQueryPattern.ReplaceAllString(text, "$1?[hidden]")
 }

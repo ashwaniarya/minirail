@@ -3,7 +3,9 @@ package docker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -617,6 +619,19 @@ func (c *CLI) PullImage(ctx context.Context, imageRef string) (string, error) {
 		return "", fmt.Errorf("docker pull %s reported no digest", imageRef)
 	}
 	return match[1], nil
+}
+
+// ImageVolumes lists the paths an image declares as volumes.
+func (c *CLI) ImageVolumes(ctx context.Context, imageRef string) ([]string, error) {
+	output, err := runDocker(ctx, "image", "inspect", "--format", "{{json .Config.Volumes}}", imageRef)
+	if err != nil {
+		return nil, err
+	}
+	var declared map[string]struct{}
+	if err := json.Unmarshal([]byte(output), &declared); err != nil {
+		return nil, fmt.Errorf("read the volumes of image %s: %w", imageRef, err)
+	}
+	return slices.Sorted(maps.Keys(declared)), nil
 }
 
 // PruneAppImages removes the app's images except the newly deployed one and the previous one.

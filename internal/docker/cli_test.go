@@ -626,3 +626,32 @@ func TestReconnectPlatformJoinsEachProjectNetwork(t *testing.T) {
 		[]string{"network connect minirail minirail-caddy", "network disconnect minirail minirail-postgres"},
 	)
 }
+
+func TestImageVolumes(t *testing.T) {
+	original := dockerExec
+	t.Cleanup(func() { dockerExec = original })
+	for output, want := range map[string][]string{
+		"null\n":                   nil,
+		`{"/logs":{},"/data":{}}`:  {"/data", "/logs"},
+		"Error: something changed": nil,
+	} {
+		dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+			return []byte(output), nil
+		}
+		got, err := (&CLI{}).ImageVolumes(context.Background(), "redis:8")
+		if !slices.Equal(got, want) || (err != nil) != strings.HasPrefix(output, "Error") {
+			t.Errorf("docker said %q: got %q, %v", output, got, err)
+		}
+	}
+}
+
+func TestPulledImagesAreNeverPruned(t *testing.T) {
+	calls := fakeDocker(t, func(string) string { return "" })
+	app := apps.App{Name: "db", Image: "ghcr.io/acme/db:17", Root: ".", Type: apps.Worker, Port: 8080, Replicas: 1}
+	if err := (&CLI{}).PruneAppImages(context.Background(), app, "ghcr.io/acme/db:17@sha256:new", "sha256:old"); err != nil {
+		t.Error(err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("another app may share a pulled image, docker calls: %q", *calls)
+	}
+}
