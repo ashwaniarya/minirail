@@ -183,6 +183,7 @@ grep -q 'bad-worker-20200101-000000.sql.gz could not be encrypted' "$work/out" |
 expect_backups "unencryptable kept dump" "bad-worker old,caddy-data new.age,db-worker new.age,postgres new.age"
 
 if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
+    start_with_old_backups
     age-keygen -o "$work/key" 2>/dev/null
     BACKUP_AGE_RECIPIENT="$(age-keygen -y "$work/key")" run_backup || fail "encrypted backup failed: $(cat "$work/out")"
     expect_backups "encrypted run" "bad-worker new.age,caddy-data new.age,db-worker new.age,postgres new.age"
