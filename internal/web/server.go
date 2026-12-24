@@ -441,6 +441,9 @@ func (s *Server) validateApp(app apps.App) error {
 	if err != nil {
 		return err
 	}
+	if err := app.CheckVolumesFree(allApps); err != nil {
+		return err
+	}
 	return app.CheckHostsFree(s.Config.Domain, allApps)
 }
 
@@ -814,12 +817,21 @@ func (s *Server) saveImageVolumes(ctx context.Context, app apps.App, imageRef st
 	if err != nil {
 		return app, err
 	}
-	volumes := apps.WithVolumesFor(app.Volumes, declaredPaths)
+	s.appsMu.Lock()
+	defer s.appsMu.Unlock()
+	allApps, err := s.Store.ListApps()
+	if err != nil {
+		return app, err
+	}
+	volumes := app.WithVolumesFor(declaredPaths, allApps)
 	if len(volumes) == len(app.Volumes) {
 		return app, nil
 	}
 	app.Volumes = volumes
-	return app, s.saveResources(app)
+	if err := s.validateApp(app); err != nil {
+		return app, err
+	}
+	return app, s.Store.SaveApp(app)
 }
 
 func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
