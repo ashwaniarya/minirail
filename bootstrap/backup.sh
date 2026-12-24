@@ -4,7 +4,9 @@
 # Settings come from /etc/minirail/backup.env (root-owned 0600, loaded by
 # systemd), so the minirail user cannot change them.
 # BACKUP_AGE_RECIPIENT encrypts every archive with age.
-# BACKUP_SYNC_COMMAND copies backups off the box and needs the recipient.
+# BACKUP_SYNC_COMMAND copies backups off the box and needs the recipient. It runs
+# twice: before the app dumps, which can use up the service's time, and at the end.
+# BACKUP_SYNC_TIMEOUT (1h) limits the time of each of these two runs.
 # BACKUP_DUMP_TIMEOUT (30m) limits the time of each database dump.
 # BACKUP_APP_DUMP_MAX_MB (2048) limits the compressed size of each app's dump.
 
@@ -13,6 +15,7 @@ set -euo pipefail
 BACKUP_DIR="${BACKUP_DIR:-/opt/minirail/backups}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
 BACKUP_SYNC_COMMAND="${BACKUP_SYNC_COMMAND:-}"
+BACKUP_SYNC_TIMEOUT="${BACKUP_SYNC_TIMEOUT:-1h}"
 BACKUP_AGE_RECIPIENT="${BACKUP_AGE_RECIPIENT:-}"
 BACKUP_DUMP_TIMEOUT="${BACKUP_DUMP_TIMEOUT:-30m}"
 BACKUP_APP_DUMP_MAX_MB="${BACKUP_APP_DUMP_MAX_MB:-2048}"
@@ -20,6 +23,7 @@ TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 # Plaintext is written here, a sibling of BACKUP_DIR, so a sync of BACKUP_DIR never sees it.
 STAGING_DIR=""
 FAILED_DUMPS=""
+OTHER_FAILURE=""
 
 main() {
     require_encryption_for_sync
@@ -37,15 +41,16 @@ main() {
     backup_env
     backup_app_data
     publish_archives
+    encrypt_old_archives || OTHER_FAILURE=1
+    sync_to_remote || OTHER_FAILURE=1
     backup_app_databases
     cleanup_old_backups
-
-    if [[ -n "$BACKUP_SYNC_COMMAND" ]]; then
-        sync_to_remote
-    fi
+    sync_to_remote || OTHER_FAILURE=1
 
     if [[ -n "$FAILED_DUMPS" ]]; then
         echo "❌ Backup incomplete, no dump of:$FAILED_DUMPS. Their old dumps are kept until this is fixed." >&2
+    fi
+    if [[ -n "$FAILED_DUMPS$OTHER_FAILURE" ]]; then
         exit 1
     fi
 
@@ -74,6 +79,26 @@ publish_archives() {
             archive+=".age"
         fi
         mv "$archive" "$BACKUP_DIR/" || return
+    done
+}
+
+# Plaintext from before the key was set would block every sync, and a failing
+# database keeps its old dump for as long as it fails.
+encrypt_old_archives() {
+    [[ -n "$BACKUP_AGE_RECIPIENT" ]] || return 0
+
+    local plaintext encrypted
+    for plaintext in "$BACKUP_DIR"/*.sql.gz "$BACKUP_DIR"/*.tar.gz; do
+        [[ -f "$plaintext" ]] || continue
+        encrypted="$STAGING_DIR/$(basename "$plaintext").age"
+        # The old date stays, because cleanup_old_backups goes by it.
+        if ! { age -r "$BACKUP_AGE_RECIPIENT" -o "$encrypted" "$plaintext" \
+            && touch -r "$plaintext" "$encrypted" \
+            && mv "$encrypted" "$BACKUP_DIR/" \
+            && rm "$plaintext"; }; then
+            echo "❌ $plaintext could not be encrypted, so it stays as it is." >&2
+            return 1
+        fi
     done
 }
 
@@ -174,14 +199,20 @@ cleanup_old_backups() {
 # BACKUP_SYNC_COMMAND is any shell command that copies "$BACKUP_DIR" off
 # this box (rclone, rsync, restic, ...). It sees BACKUP_DIR and TIMESTAMP.
 sync_to_remote() {
+    [[ -n "$BACKUP_SYNC_COMMAND" ]] || return 0
+
     local leftover
     leftover="$(find "$BACKUP_DIR" -type f \( -name '*.gz' -o -name '*.sql' -o -name '*.tar' \) -print -quit)"
     if [[ -n "$leftover" ]]; then
         echo "Refusing off-box sync: plaintext archive in $BACKUP_DIR ($leftover). Encrypt or remove it." >&2
-        exit 1
+        return 1
     fi
     echo "☁️  Running BACKUP_SYNC_COMMAND..."
-    BACKUP_DIR="$BACKUP_DIR" TIMESTAMP="$TIMESTAMP" bash -c "$BACKUP_SYNC_COMMAND"
+    if ! BACKUP_DIR="$BACKUP_DIR" TIMESTAMP="$TIMESTAMP" \
+        timeout -k 10 "$BACKUP_SYNC_TIMEOUT" bash -c "$BACKUP_SYNC_COMMAND"; then
+        echo "❌ Off-box sync failed or took longer than $BACKUP_SYNC_TIMEOUT." >&2
+        return 1
+    fi
     echo "   Remote sync complete"
 }
 

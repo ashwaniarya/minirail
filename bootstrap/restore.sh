@@ -1,40 +1,32 @@
 #!/usr/bin/env bash
-# Load a dump made by backup.sh into a running Postgres container.
+# Load a dump made by backup.sh into a running Postgres container that has no tables.
 #
-#   restore.sh [--force] <container> <dump.sql.gz | dump.sql.gz.age>
+#   restore.sh <container> <dump.sql.gz | dump.sql.gz.age>
 #
 # An .age file needs BACKUP_AGE_IDENTITY=<path to the age key file>.
-# --force restores over existing tables: databases in the dump are replaced.
 # Stop the apps that use the database first. Roles and passwords, the
 # superuser's included, become the ones in the dump.
 
 set -euo pipefail
 
-FORCE=""
 CONTAINER=""
 DUMP_FILE=""
 
 main() {
-    if [[ "${1:-}" == "--force" ]]; then
-        FORCE=1
-        shift
-    fi
     if [[ $# -ne 2 || "$1" == -* ]]; then
-        die "Usage: restore.sh [--force] <container> <dump.sql.gz | dump.sql.gz.age>"
+        die "Usage: restore.sh <container> <dump.sql.gz | dump.sql.gz.age>"
     fi
     CONTAINER="$1"
     DUMP_FILE="$2"
 
     require_complete_dump
     require_no_other_clients
-    if [[ -z "$FORCE" ]]; then
-        require_empty_server
-    fi
+    require_empty_server
 
     echo "🔄 Restoring $DUMP_FILE into $CONTAINER..."
     if ! restorable_sql | docker exec -i "$CONTAINER" sh -c \
         'exec psql -X -q -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres' >/dev/null; then
-        die "Restore stopped halfway, see the error above. Fix it, then run again with --force."
+        die "Restore stopped halfway, see the error above. Fix it, then start again with an empty database volume."
     fi
     echo "✅ Restored. Roles and passwords in $CONTAINER are now the ones in the dump."
 }
@@ -78,7 +70,7 @@ require_empty_server() {
     while IFS= read -r database; do
         table_count="$(query "$database" "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'm', 'v', 'S', 'f') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'" </dev/null)" \
             || die "Cannot check whether database $database is empty."
-        [[ "$table_count" == 0 ]] || die "Database $database in $CONTAINER is not empty. Use --force to replace it."
+        [[ "$table_count" == 0 ]] || die "Database $database in $CONTAINER is not empty. Restore works only into an empty server."
     done <<<"$databases"
 }
 

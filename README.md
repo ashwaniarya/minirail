@@ -237,7 +237,9 @@ The app connects on the Docker network. The hostname is `postgres` and the port 
 
 `backup.sh` dumps `minirail-postgres` and every app whose image is a Postgres image (its environment sets `PGDATA`). The files are `postgres-<timestamp>.sql.gz` and `<app>-<type>-<timestamp>.sql.gz`. The platform's own archives are saved before any app's dump starts. If a database cannot be dumped, a stopped one included, the others are still saved, the script exits with an error, and the old dumps of that database are kept.
 
-Each dump may take 30 minutes (`BACKUP_DUMP_TIMEOUT`), and an app's dump may be 2048 MB compressed (`BACKUP_APP_DUMP_MAX_MB`). Change them in `/etc/minirail/backup.env`. The nightly service stops after 6 hours in total.
+Each dump may take 30 minutes (`BACKUP_DUMP_TIMEOUT`), and an app's dump may be 2048 MB compressed (`BACKUP_APP_DUMP_MAX_MB`). Change them in `/etc/minirail/backup.env`. The nightly service stops after 8 hours in total.
+
+`BACKUP_SYNC_COMMAND` copies the archives off the box and needs `BACKUP_AGE_RECIPIENT`. It runs twice a night: after the platform's own archives are saved, and at the end with the app dumps. Each run may take 1 hour (`BACKUP_SYNC_TIMEOUT`). Archives from before `BACKUP_AGE_RECIPIENT` was set are encrypted first.
 
 To restore, stop the apps that use the database, then on the VPS:
 
@@ -248,7 +250,7 @@ To restore, stop the apps that use the database, then on the VPS:
 BACKUP_AGE_IDENTITY=/path/to/age-key.txt /opt/minirail/bin/restore.sh <container> <dump.sql.gz.age>
 ```
 
-It refuses a server that already has tables. `--force` replaces the databases that are in the dump. Roles and passwords become the ones in the dump.
+It works only into an empty server: one that already has tables is refused. If a restore stops halfway, start again with an empty database volume. Roles and passwords become the ones in the dump.
 
 ### GitHub Webhook (Auto-deploy on push)
 
