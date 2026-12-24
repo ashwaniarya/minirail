@@ -93,3 +93,23 @@ func TestValidateProjectUsesAppNameRules(t *testing.T) {
 		}
 	}
 }
+
+func TestWithVolumesForNamesEveryNewPath(t *testing.T) {
+	existing := []string{"data:/srv/", "logs:/var/log"}
+	paths := []string{"/srv", "/data", "/DATA/", "/2024", "/var/lib/a-very-long-directory-name/data", "/var/lib/a-very-long-directory-name/logs"}
+	want := []string{
+		"data:/srv/", "logs:/var/log", "data-2:/data", "data-3:/DATA", "data-4:/2024",
+		"var-lib-a-very-long-direct:/var/lib/a-very-long-directory-name/data",
+		"var-lib-a-very-long-direct-2:/var/lib/a-very-long-directory-name/logs",
+	}
+	got := WithVolumesFor(existing, paths)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if err := validateVolumes(got); err != nil {
+		t.Error(err)
+	}
+	if again := WithVolumesFor(got, paths); !reflect.DeepEqual(again, want) {
+		t.Errorf("a second deploy changed the volumes: %q", again)
+	}
+}

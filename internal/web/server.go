@@ -789,16 +789,37 @@ func (s *Server) deployPulledImage(appName string) {
 	defer cancel()
 
 	log.Printf("Pulling image %s for %s", app.Image, app.Name)
+	startedAt := time.Now()
 	digest, err := s.DockerCLI.PullImage(ctx, app.Image)
+	imageRef := build.DeployedImageRef(s.Config.Registry, app, digest)
+	if err == nil {
+		app, err = s.saveImageVolumes(ctx, app, imageRef)
+	}
+	s.Builder.RecordPull(app.Name, digest, startedAt, err)
 	if err != nil {
 		log.Printf("Failed to pull image for %s: %v", app.Name, err)
 		return
 	}
-	if err := s.deployImage(ctx, app, build.DeployedImageRef(s.Config.Registry, app, digest), digest); err != nil {
+	if err := s.deployImage(ctx, app, imageRef, digest); err != nil {
 		log.Printf("Deploy failed: %v", err)
 		return
 	}
 	log.Printf("Deploy succeeded for %s", app.Name)
+}
+
+// saveImageVolumes names every volume the image declares. Docker would give an unnamed one
+// a new, empty volume on each deploy.
+func (s *Server) saveImageVolumes(ctx context.Context, app apps.App, imageRef string) (apps.App, error) {
+	declaredPaths, err := s.DockerCLI.ImageVolumes(ctx, imageRef)
+	if err != nil {
+		return app, err
+	}
+	volumes := apps.WithVolumesFor(app.Volumes, declaredPaths)
+	if len(volumes) == len(app.Volumes) {
+		return app, nil
+	}
+	app.Volumes = volumes
+	return app, s.saveResources(app)
 }
 
 func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {

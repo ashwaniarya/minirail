@@ -68,6 +68,7 @@ var (
 	reservedNames = []string{"console", "www", "minirail"}
 	memoryPattern = regexp.MustCompile(`^[1-9][0-9]{0,5}[mg]$`)
 	volumePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,29}:/[A-Za-z0-9._/-]*$`)
+	nameGaps      = regexp.MustCompile(`[^a-z0-9]+`)
 	// imagePattern is [registry[:port]/]path[:tag][@digest] in Docker's own grammar.
 	imagePattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/)?` +
 		`[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*` +
@@ -201,6 +202,42 @@ func validateVolumes(volumes []string) error {
 // VolumeName is the Docker named volume behind one app volume.
 func VolumeName(appName, volumeName string) string {
 	return "minirail-" + appName + "-" + volumeName
+}
+
+// WithVolumesFor adds a named volume for every container path that has none yet.
+func WithVolumesFor(volumes, containerPaths []string) []string {
+	var names, paths []string
+	for _, volume := range volumes {
+		name, mountPath, _ := strings.Cut(volume, ":")
+		names = append(names, name)
+		paths = append(paths, path.Clean(mountPath))
+	}
+	for _, containerPath := range containerPaths {
+		containerPath = path.Clean(containerPath)
+		if slices.Contains(paths, containerPath) {
+			continue
+		}
+		name := freeVolumeName(containerPath, names)
+		names = append(names, name)
+		paths = append(paths, containerPath)
+		volumes = append(volumes, name+":"+containerPath)
+	}
+	return volumes
+}
+
+// freeVolumeName turns /var/lib/data into var-lib-data, numbered when that name is taken.
+func freeVolumeName(containerPath string, takenNames []string) string {
+	const maxBaseLength = 26 // leaves room for a number within the 30 characters of volumePattern
+	base := strings.TrimLeft(nameGaps.ReplaceAllString(strings.ToLower(containerPath), "-"), "-0123456789")
+	base = strings.TrimRight(base[:min(len(base), maxBaseLength)], "-")
+	if base == "" {
+		base = "data"
+	}
+	name := base
+	for number := 2; slices.Contains(takenNames, name); number++ {
+		name = base + "-" + strconv.Itoa(number)
+	}
+	return name
 }
 
 // ParseVolumes splits a comma or newline separated list of name:/path entries.
