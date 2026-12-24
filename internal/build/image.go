@@ -38,8 +38,9 @@ func DeployedImageRef(registry string, app apps.App, version string) string {
 	return name + "@" + version
 }
 
-// RecordPull lists the pull of a ready-made image with the app's builds.
-func (b *Builder) RecordPull(appName, digest string, startedAt time.Time, pullErr error) {
+// RecordImageDeploy lists the deploy of a ready-made image with the app's builds. It returns
+// the failure as the page shows it, without credentials.
+func (b *Builder) RecordImageDeploy(appName, digest string, startedAt time.Time, deployErr error) string {
 	record := &BuildRecord{
 		AppName:    appName,
 		SHA:        digest,
@@ -47,14 +48,15 @@ func (b *Builder) RecordPull(appName, digest string, startedAt time.Time, pullEr
 		StartedAt:  startedAt,
 		FinishedAt: time.Now(),
 	}
-	if pullErr != nil {
+	if deployErr != nil {
 		record.Status = StatusFailed
-		record.Error = trimBuildLog(b.withoutCredentials(pullErr.Error()))
+		record.Error = trimBuildLog(b.withoutCredentials(deployErr.Error()))
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.builds[buildKey(appName, digest)] = record
 	b.pruneBuilds(appName)
+	return record.Error
 }
 
 // withoutCredentials also cuts URL queries: registries redirect to signed download links.
