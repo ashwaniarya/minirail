@@ -3,9 +3,12 @@
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 <form method="post" action="/apps/new">
 <p><label>Name <input name="name" value="{{.App.Name}}" required></label></p>
-<p><label>GitHub repo <input name="repo" value="{{.App.Repo}}" placeholder="https://github.com/owner/repo" required></label></p>
-<p><label>Branch <input name="branch" value="{{.App.Branch}}" required></label></p>
+<p>Fill in a repo and branch to build, or an image to run as it is.</p>
+<p><label>GitHub repo <input name="repo" value="{{.App.Repo}}" placeholder="https://github.com/owner/repo"></label></p>
+<p><label>Branch <input name="branch" value="{{.App.Branch}}" placeholder="main"></label></p>
 <p><label>Root directory <input name="root" value="{{.App.Root}}"></label></p>
+<p><label>Image (instead of a repo) <input name="image" value="{{.App.Image}}" placeholder="postgres:17"></label></p>
+<p><label>Project (optional, apps in one project share a network) <input name="project" value="{{.App.Project}}" placeholder="shop"></label></p>
 <p><label>Type <select name="type">
 <option value="web"{{if eq .App.Type "web"}} selected{{end}}>web</option>
 <option value="worker"{{if eq .App.Type "worker"}} selected{{end}}>worker</option>

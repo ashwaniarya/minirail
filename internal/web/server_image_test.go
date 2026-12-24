@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"minirail/internal/apps"
+	"minirail/internal/build"
 	"minirail/internal/caddy"
 	"minirail/internal/docker"
 	"minirail/internal/storage"
@@ -68,6 +69,62 @@ esac
 	calls = takeDockerCalls()
 	if strings.Contains(calls, "pull ") || !strings.Contains(calls, " postgres:17@"+digest) {
 		t.Errorf("env save must reuse the deployed digest, docker calls:\n%s", calls)
+	}
+}
+
+func TestCreateFormMakesAnImageAppInAProject(t *testing.T) {
+	store, err := storage.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	server := &Server{Store: store, Builder: &build.Builder{}, DockerCLI: &docker.CLI{}, Config: apps.Config{Domain: "example.com"}}
+
+	form := httptest.NewRecorder()
+	server.newForm(form, httptest.NewRequest("GET", "/apps/new", nil))
+	for _, field := range []string{`name="image"`, `name="project"`} {
+		if !strings.Contains(form.Body.String(), field) {
+			t.Errorf("create form has no %s", field)
+		}
+	}
+
+	create := func(body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest("POST", "/apps/new", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		recorder := httptest.NewRecorder()
+		server.create(recorder, request)
+		return recorder
+	}
+	if response := create("name=db&repo=&branch=&root=&type=worker&image=+postgres:17+&project=+shop+"); response.Code != http.StatusSeeOther {
+		t.Fatalf("image app: status %d: %s", response.Code, response.Body)
+	}
+	app, err := store.GetApp("db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.Image != "postgres:17" || app.Project != "shop" || app.Repo != "" {
+		t.Errorf("stored image %q, project %q, repo %q", app.Image, app.Project, app.Repo)
+	}
+	for _, body := range []string{
+		"name=bad&type=worker",
+		"name=bad&type=worker&image=--privileged",
+		"name=bad&type=worker&image=postgres:17&repo=https://github.com/o/r&branch=main",
+	} {
+		if response := create(body); response.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", body, response.Code)
+		}
+	}
+
+	request := httptest.NewRequest("GET", "/apps/db", nil)
+	request.SetPathValue("name", "db")
+	detail := httptest.NewRecorder()
+	server.detail(detail, request)
+	page := detail.Body.String()
+	if !strings.Contains(page, "worker · postgres:17") || !strings.Contains(page, "Pull and deploy") {
+		t.Errorf("detail page does not describe the image app: %s", page)
+	}
+	if strings.Contains(page, "Auto-deploy") {
+		t.Error("an image app has no repo to auto-deploy from")
 	}
 }
 

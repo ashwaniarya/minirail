@@ -1252,5 +1252,7 @@ func parseAppForm(r *http.Request) apps.App {
 		Hosts:    apps.ParseHosts(r.FormValue("hosts")),
 		Memory:   strings.ToLower(strings.TrimSpace(r.FormValue("memory"))),
 		Volumes:  apps.ParseVolumes(r.FormValue("volumes")),
+		Image:    strings.TrimSpace(r.FormValue("image")),
+		Project:  strings.TrimSpace(r.FormValue("project")),
 	}
 }
