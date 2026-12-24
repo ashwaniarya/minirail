@@ -1,6 +1,11 @@
 package build
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+
+	"minirail/internal/apps"
+)
 
 // localRegistry is not a real registry. Tagging images with it makes Docker
 // try to pull from that host (on a Mac that is often AirPlay on port 5000).
@@ -14,4 +19,14 @@ func ImageRef(registry, appName, sha string) string {
 		return fmt.Sprintf("%s/%s:%s", registry, appName, sha)
 	}
 	return fmt.Sprintf("minirail/%s:%s", appName, sha)
+}
+
+// DeployedImageRef is the image behind one deployed version of an app. A pulled image
+// is pinned by digest, so a moved tag cannot change it when the app is only recreated.
+func DeployedImageRef(registry string, app apps.App, version string) string {
+	if app.Image == "" {
+		return ImageRef(registry, app.Name, version)
+	}
+	name, _, _ := strings.Cut(app.Image, "@")
+	return name + "@" + version
 }

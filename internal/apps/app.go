@@ -52,6 +52,9 @@ type App struct {
 	// Project names the private network the app shares with other apps of the same project.
 	// Empty means the app sits alone on its own network. App and project networks never collide.
 	Project string `json:",omitempty"`
+	// Image is a ready-made image to pull, e.g. "postgres:17", instead of building Repo.
+	// DeployedSHA then holds the digest that was pulled.
+	Image string `json:",omitempty"`
 }
 
 var (
@@ -65,6 +68,10 @@ var (
 	reservedNames = []string{"console", "www", "minirail"}
 	memoryPattern = regexp.MustCompile(`^[1-9][0-9]{0,5}[mg]$`)
 	volumePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,29}:/[A-Za-z0-9._/-]*$`)
+	// imagePattern is [registry[:port]/]path[:tag][@digest] in Docker's own grammar.
+	imagePattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/)?` +
+		`[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*` +
+		`(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[0-9a-f]{64})?$`)
 	// MaxMemoryMB caps one app container's memory limit.
 	MaxMemoryMB = 8192
 )
@@ -85,6 +92,12 @@ func (a App) Validate() error {
 		return fmt.Errorf("name %q is reserved", a.Name)
 	case a.Project != "" && (len(a.Project) > 30 || !namePattern.MatchString(a.Project) || slices.Contains(reservedNames, a.Project)):
 		return errors.New("project must follow the app name rules: 1-30 lowercase letters, digits or dashes, starting with a letter and ending with a letter or digit")
+	case a.Image != "" && a.Repo != "":
+		return errors.New("set a repo or an image, not both")
+	case a.Image != "":
+		if len(a.Image) > 255 || !imagePattern.MatchString(a.Image) {
+			return errors.New("image must look like postgres:17 or ghcr.io/owner/name:tag")
+		}
 	case !repoPattern.MatchString(a.Repo):
 		return errors.New("repo must look like https://github.com/<owner>/<repo>")
 	case len(a.Branch) > 100 || !branchPattern.MatchString(a.Branch) || strings.Contains(a.Branch, "..") || strings.HasPrefix(a.Branch, "-"):

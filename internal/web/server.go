@@ -61,12 +61,7 @@ var errBadRequest = errors.New("bad request")
 var templateFiles embed.FS
 
 var templateFuncs = template.FuncMap{
-	"short": func(sha string) string {
-		if len(sha) > 7 {
-			return sha[:7]
-		}
-		return sha
-	},
+	"short": shortSHA,
 	"nonce": func() string { return "" },
 	"buildStatus": func(record *build.BuildRecord) string {
 		if record == nil {
@@ -602,7 +597,7 @@ func (s *Server) runCronNow(ctx context.Context, app apps.App) error {
 		return err
 	}
 
-	imageRef := build.ImageRef(s.Config.Registry, app.Name, app.DeployedSHA)
+	imageRef := build.DeployedImageRef(s.Config.Registry, app, app.DeployedSHA)
 
 	// Create a one-off container for the cron job
 	// This is a simplified version - in production you'd want to track this better
@@ -640,7 +635,7 @@ func (s *Server) saveEnvHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if app.DeployedSHA != "" {
-		imageRef := build.ImageRef(s.Config.Registry, app.Name, app.DeployedSHA)
+		imageRef := build.DeployedImageRef(s.Config.Registry, app, app.DeployedSHA)
 		if _, err := s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env); err != nil {
 			fail(w, fmt.Errorf("restart app with new environment: %w", err))
 			return
@@ -748,6 +743,11 @@ func (s *Server) deployHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deployBackground(app apps.App) {
+	if app.Image != "" {
+		s.deployPulledImage(app.Name)
+		return
+	}
+
 	// Use background context with generous timeout
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -767,14 +767,20 @@ func (s *Server) deployBackground(app apps.App) {
 	s.deployBackgroundWithSHA(app, sha)
 }
 
-func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
+// lockForDeploy waits for the app lock, replaces an older waiting deploy, and
+// returns the app as it is stored now.
+func (s *Server) lockForDeploy(appName string) (apps.App, func(), error) {
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), deployLockWait)
-	entry := s.deployQueue.enqueue(app.Name, cancelWait)
-	unlock, err := s.appLocks.lock(waitCtx, app.Name)
-	s.deployQueue.dequeue(app.Name, entry)
-	cancelWait()
+	defer cancelWait()
+	entry := s.deployQueue.enqueue(appName, cancelWait)
+	defer s.deployQueue.dequeue(appName, entry)
+	return s.lockedApp(waitCtx, appName)
+}
+
+func (s *Server) deployPulledImage(appName string) {
+	app, unlock, err := s.lockForDeploy(appName)
 	if err != nil {
-		log.Printf("Skipping deploy of %s@%s: superseded or timed out waiting for the app lock", app.Name, shortSHA(sha))
+		log.Printf("Skipping deploy of %s: %v", appName, err)
 		return
 	}
 	defer unlock()
@@ -782,12 +788,30 @@ func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
 	ctx, cancel := context.WithTimeout(context.Background(), deployTimeout)
 	defer cancel()
 
-	current, err := s.Store.GetApp(app.Name)
+	log.Printf("Pulling image %s for %s", app.Image, app.Name)
+	digest, err := s.DockerCLI.PullImage(ctx, app.Image)
+	if err != nil {
+		log.Printf("Failed to pull image for %s: %v", app.Name, err)
+		return
+	}
+	if err := s.deployImage(ctx, app, build.DeployedImageRef(s.Config.Registry, app, digest), digest); err != nil {
+		log.Printf("Deploy failed: %v", err)
+		return
+	}
+	log.Printf("Deploy succeeded for %s", app.Name)
+}
+
+func (s *Server) deployBackgroundWithSHA(app apps.App, sha string) {
+	current, unlock, err := s.lockForDeploy(app.Name)
 	if err != nil {
 		log.Printf("Skipping deploy of %s@%s: %v", app.Name, shortSHA(sha), err)
 		return
 	}
+	defer unlock()
 	app = current
+
+	ctx, cancel := context.WithTimeout(context.Background(), deployTimeout)
+	defer cancel()
 
 	// Trigger build
 	if err := s.Builder.TriggerBuild(ctx, app, sha); err != nil {
@@ -903,7 +927,7 @@ func (s *Server) attachPostgres(ctx context.Context, app apps.App) error {
 	if app.DeployedSHA == "" {
 		return nil
 	}
-	imageRef := build.ImageRef(s.Config.Registry, app.Name, app.DeployedSHA)
+	imageRef := build.DeployedImageRef(s.Config.Registry, app, app.DeployedSHA)
 	_, err = s.DockerCLI.CreateContainer(ctx, app, imageRef, app.DeployedSHA, env)
 	if err != nil {
 		return fmt.Errorf("restart app with DATABASE_URL: %w", err)
@@ -1163,6 +1187,7 @@ func verifySignature(secret string, body []byte, header string) bool {
 }
 
 func shortSHA(sha string) string {
+	sha = strings.TrimPrefix(sha, "sha256:")
 	if len(sha) > 7 {
 		return sha[:7]
 	}
