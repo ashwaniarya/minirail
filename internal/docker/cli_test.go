@@ -304,7 +304,7 @@ func TestRemoveContainerIdempotent(t *testing.T) {
 	ctx := context.Background()
 
 	// docker rm -f is idempotent - it doesn't fail if container doesn't exist
-	err = cli.RemoveContainer(ctx, "nonexistent-container")
+	err = cli.RemoveContainer(ctx, "nonexistent-container", apps.Web)
 	// This may or may not error depending on docker version, both are acceptable
 	if err != nil {
 		t.Logf("RemoveContainer for non-existent container: %v (acceptable)", err)
@@ -402,24 +402,26 @@ func TestCreateContainerKeepsOldUntilNewIsCreated(t *testing.T) {
 	}
 }
 
-func TestLiveContainersGetAMinuteToStopBeforeRemoval(t *testing.T) {
-	calls := fakeDocker(t, func(args string) string {
-		if strings.Contains(args, "label=minirail.app=db") {
-			return "c1\tminirail-net-db"
+func TestLiveContainersGetTimeToStopBeforeRemoval(t *testing.T) {
+	for appType, seconds := range map[apps.Type]string{apps.Web: "10", apps.Worker: "60", apps.Cron: "60"} {
+		calls := fakeDocker(t, func(args string) string {
+			if strings.Contains(args, "label=minirail.app=db") && strings.Contains(args, LabelType) {
+				return "c1\tminirail-net-db\t" + string(appType)
+			}
+			return ""
+		})
+		app := apps.App{Name: "db", Type: appType}
+		if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
+			t.Fatal(err)
 		}
-		return ""
-	})
-	app := apps.App{Name: "db", Type: apps.Worker}
-	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&CLI{}).DeleteAllAppContainers(context.Background(), "db"); err != nil {
-		t.Fatal(err)
-	}
-	for _, container := range []string{"minirail-db-worker", "c1"} {
-		stop := slices.Index(*calls, "stop -t 60 "+container)
-		if stop < 0 || slices.Index(*calls, "rm -f "+container) < stop {
-			t.Errorf("%s must be stopped with -t 60 before rm -f, calls: %q", container, *calls)
+		if err := (&CLI{}).DeleteAllAppContainers(context.Background(), "db"); err != nil {
+			t.Fatal(err)
+		}
+		for _, container := range []string{"minirail-db-" + string(appType), "c1"} {
+			stop := slices.Index(*calls, "stop -t "+seconds+" "+container)
+			if stop < 0 || slices.Index(*calls, "rm -f "+container) < stop {
+				t.Errorf("%s must be stopped with -t %s before rm -f, calls: %q", container, seconds, *calls)
+			}
 		}
 	}
 }
@@ -625,4 +627,33 @@ func TestReconnectPlatformJoinsEachProjectNetwork(t *testing.T) {
 		},
 		[]string{"network connect minirail minirail-caddy", "network disconnect minirail minirail-postgres"},
 	)
+}
+
+func TestImageVolumes(t *testing.T) {
+	original := dockerExec
+	t.Cleanup(func() { dockerExec = original })
+	for output, want := range map[string][]string{
+		"null\n":                   nil,
+		`{"/logs":{},"/data":{}}`:  {"/data", "/logs"},
+		"Error: something changed": nil,
+	} {
+		dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+			return []byte(output), nil
+		}
+		got, err := (&CLI{}).ImageVolumes(context.Background(), "redis:8")
+		if !slices.Equal(got, want) || (err != nil) != strings.HasPrefix(output, "Error") {
+			t.Errorf("docker said %q: got %q, %v", output, got, err)
+		}
+	}
+}
+
+func TestPulledImagesAreNeverPruned(t *testing.T) {
+	calls := fakeDocker(t, func(string) string { return "" })
+	app := apps.App{Name: "db", Image: "ghcr.io/acme/db:17", Root: ".", Type: apps.Worker, Port: 8080, Replicas: 1}
+	if err := (&CLI{}).PruneAppImages(context.Background(), app, "ghcr.io/acme/db:17@sha256:new", "sha256:old"); err != nil {
+		t.Error(err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("another app may share a pulled image, docker calls: %q", *calls)
+	}
 }

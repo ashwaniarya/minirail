@@ -93,3 +93,44 @@ func TestValidateProjectUsesAppNameRules(t *testing.T) {
 		}
 	}
 }
+
+func TestWithVolumesForNamesEveryNewPath(t *testing.T) {
+	app := App{Name: "x", Volumes: []string{"data:/srv/", "logs:/var/log"}}
+	paths := []string{"/srv", "/data", "/DATA/", "/2024", "/var/lib/a-very-long-directory-name/data", "/var/lib/a-very-long-directory-name/logs"}
+	want := []string{
+		"data:/srv/", "logs:/var/log", "data-2:/data", "data-3:/DATA", "data-4:/2024",
+		"var-lib-a-very-long-direct:/var/lib/a-very-long-directory-name/data",
+		"var-lib-a-very-long-direct-2:/var/lib/a-very-long-directory-name/logs",
+	}
+	got := app.WithVolumesFor(paths, nil)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if err := validateVolumes(got); err != nil {
+		t.Error(err)
+	}
+	app.Volumes = got
+	if again := app.WithVolumesFor(paths, nil); !reflect.DeepEqual(again, want) {
+		t.Errorf("a second deploy changed the volumes: %q", again)
+	}
+}
+
+func TestVolumesOfOtherAppsAreNotReused(t *testing.T) {
+	existing := []App{{Name: "shop", Volumes: []string{"db-data:/data"}}}
+
+	typed := App{Name: "shop-db", Volumes: []string{"logs:/logs", "data:/data"}}
+	if err := typed.CheckVolumesFree(existing); err == nil || !strings.Contains(err.Error(), `"data:/data"`) || !strings.Contains(err.Error(), "app shop,") {
+		t.Errorf("a typed volume that belongs to shop must be rejected by name, got %v", err)
+	}
+	if err := typed.CheckVolumesFree(append(existing, typed)); err != nil {
+		t.Errorf("a clash that is already stored must not block its app: %v", err)
+	}
+	if err := existing[0].CheckVolumesFree(existing); err != nil {
+		t.Errorf("an app clashes with itself: %v", err)
+	}
+
+	derived := App{Name: "shop-db"}.WithVolumesFor([]string{"/data"}, existing)
+	if !reflect.DeepEqual(derived, []string{"data-2:/data"}) {
+		t.Errorf("a derived volume must take the next free name, got %q", derived)
+	}
+}

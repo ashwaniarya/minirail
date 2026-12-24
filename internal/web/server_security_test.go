@@ -584,6 +584,36 @@ func TestRemoveKeepsTheAppWhenContainerOrRouteRemovalFails(t *testing.T) {
 	}
 }
 
+func TestRemoveFinishesAfterTheTabCloses(t *testing.T) {
+	store, err := storage.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveApp(apps.App{Name: "site", Type: apps.Web}); err != nil {
+		t.Fatal(err)
+	}
+	tab, closeTab := context.WithCancel(context.Background())
+	defer closeTab()
+	caddyStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		closeTab()
+		time.Sleep(50 * time.Millisecond) // a request tied to the tab gives up now
+		w.Write([]byte("[]"))
+	}))
+	defer caddyStub.Close()
+	binDir := t.TempDir()
+	os.WriteFile(filepath.Join(binDir, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	t.Setenv("PATH", binDir)
+	server := &Server{Store: store, DockerCLI: &docker.CLI{}, CaddyClient: caddy.NewClient(caddyStub.URL)}
+
+	request := httptest.NewRequest("POST", "/apps/site/delete", nil).WithContext(tab)
+	request.SetPathValue("name", "site")
+	recorder := httptest.NewRecorder()
+	server.remove(recorder, request)
+	if _, err := store.GetApp("site"); err == nil {
+		t.Errorf("a closed tab left the app half deleted: status %d: %s", recorder.Code, recorder.Body)
+	}
+}
+
 func TestSaveResourcesStoresAValidProjectOnly(t *testing.T) {
 	store, err := storage.NewFileStore(t.TempDir())
 	if err != nil {
