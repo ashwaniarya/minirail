@@ -117,6 +117,59 @@ func TestImageAppKeepsTheDataOfDeclaredVolumes(t *testing.T) {
 	}
 }
 
+func TestAppsNeverShareADockerVolume(t *testing.T) {
+	server, app, takeDockerCalls := imageAppServer(t, "echo 'Digest: sha256:"+strings.Repeat("a", 64)+"'")
+	for _, other := range []apps.App{
+		{Name: "shop", Volumes: []string{"db-data:/data"}},
+		{Name: "shop-api", Repo: "https://github.com/o/r", Branch: "main", Root: ".", Type: apps.Worker, Replicas: 1},
+		{Name: "db-var", Volumes: []string{"lib-postgresql-data:/data"}},
+	} {
+		if err := server.Store.SaveApp(other); err != nil {
+			t.Fatal(err)
+		}
+	}
+	post := func(handler http.HandlerFunc, appName, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest("POST", "/", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.SetPathValue("name", appName)
+		recorder := httptest.NewRecorder()
+		handler(recorder, request)
+		return recorder
+	}
+
+	created := post(server.create, "", "name=shop-db&repo=https://github.com/o/r&branch=main&root=.&type=worker&volumes=data:/data")
+	if created.Code != http.StatusBadRequest || !strings.Contains(created.Body.String(), "app shop,") {
+		t.Errorf("create: status %d: %s", created.Code, created.Body)
+	}
+	if err := server.Store.SaveApp(apps.App{Name: "shop-api-x", Volumes: []string{"data:/data"}}); err != nil {
+		t.Fatal(err)
+	}
+	edited := post(server.saveResourcesHandler, "shop-api", "volumes=x-data:/data")
+	if edited.Code != http.StatusBadRequest || !strings.Contains(edited.Body.String(), "app shop-api-x,") {
+		t.Errorf("edit: status %d: %s", edited.Code, edited.Body)
+	}
+
+	server.deployBackground(app)
+	const derived = "var-lib-postgresql-data-2:/var/lib/postgresql/data"
+	if calls := takeDockerCalls(); !strings.Contains(calls, "-v minirail-db-"+derived+" ") {
+		t.Errorf("deploy must take the next free volume name, docker calls:\n%s", calls)
+	}
+}
+
+func TestAppsThatAlreadyShareAVolumeStillDeploy(t *testing.T) {
+	server, app, takeDockerCalls := imageAppServer(t, "echo 'Digest: sha256:"+strings.Repeat("a", 64)+"'")
+	app.Volumes = []string{"var-data:/data"}
+	for _, stored := range []apps.App{app, {Name: "db-var", Volumes: []string{"data:/data"}}} {
+		if err := server.Store.SaveApp(stored); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server.deployBackground(app)
+	if calls := takeDockerCalls(); !strings.Contains(calls, "-v minirail-db-var-data:/data ") || !strings.Contains(calls, "start minirail-db-worker") {
+		t.Errorf("a stored app must keep its volume and deploy, docker calls:\n%s", calls)
+	}
+}
+
 func TestPullFailureIsShownWithoutCredentials(t *testing.T) {
 	server, app, takeDockerCalls := imageAppServer(t,
 		`echo 'manifest unknown, sent hunter2 to https://robot:swordfish@registry.example/v2 and https://cdn.example/blob?X-Signature=opensesame'; exit 1`)
