@@ -36,9 +36,10 @@ const (
 	DefaultMemoryLimit  = "512m"
 	minMemoryLimitBytes = 64 << 20
 	pidsLimit           = "512"
-	// StopTimeout is how long an app may take to shut down before it is killed.
-	// Docker's own 10 seconds can cut off a database that is writing its last checkpoint.
-	StopTimeout = 60 * time.Second
+	// StopTimeout is how long an app may take to shut down before it is killed. A worker can be
+	// a database writing its last checkpoint; a web app gets less, its visitors wait meanwhile.
+	StopTimeout    = 60 * time.Second
+	webStopTimeout = 10 * time.Second
 )
 
 var (
@@ -338,7 +339,7 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 	// shorter deadline nor a closed browser tab may interrupt the swap.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StopTimeout+30*time.Second)
 	defer cancel()
-	c.RemoveContainer(ctx, containerName) // absent on first deploy
+	c.RemoveContainer(ctx, containerName, app.Type) // absent on first deploy
 	if _, err := runDocker(ctx, "rename", pendingName, containerName); err != nil {
 		return "", err
 	}
@@ -354,8 +355,12 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 }
 
 // RemoveContainer lets a container shut down cleanly, then removes it.
-func (c *CLI) RemoveContainer(ctx context.Context, containerID string) error {
-	runDocker(ctx, "stop", "-t", strconv.Itoa(int(StopTimeout.Seconds())), containerID) // rm -f below reports what matters
+func (c *CLI) RemoveContainer(ctx context.Context, containerID string, appType apps.Type) error {
+	timeout := StopTimeout
+	if appType == apps.Web {
+		timeout = webStopTimeout
+	}
+	runDocker(ctx, "stop", "-t", strconv.Itoa(int(timeout.Seconds())), containerID) // rm -f below reports what matters
 	_, err := runDocker(ctx, "rm", "-f", containerID)
 	return err
 }
@@ -441,7 +446,7 @@ func (c *CLI) DeleteAllAppContainers(ctx context.Context, appName string) error 
 	listing, err := runDocker(ctx, "ps", "-a",
 		"--filter", fmt.Sprintf("label=%s=true", LabelManagedBy),
 		"--filter", fmt.Sprintf("label=%s=%s", LabelApp, appName),
-		"--format", `{{.ID}}\t{{.Networks}}`,
+		"--format", fmt.Sprintf(`{{.ID}}\t{{.Networks}}\t{{.Label "%s"}}`, LabelType),
 	)
 	if err != nil {
 		return err
@@ -450,11 +455,12 @@ func (c *CLI) DeleteAllAppContainers(ctx context.Context, appName string) error 
 	// The app's own network can outlive a move to another project.
 	networks := []string{appNetwork(apps.App{Name: appName})}
 	for _, line := range strings.Split(listing, "\n") {
-		containerID, attached, _ := strings.Cut(line, "\t")
+		containerID, networksAndType, _ := strings.Cut(line, "\t")
 		if containerID == "" {
 			continue
 		}
-		if err := c.RemoveContainer(ctx, containerID); err != nil {
+		attached, appType, _ := strings.Cut(networksAndType, "\t")
+		if err := c.RemoveContainer(ctx, containerID, apps.Type(appType)); err != nil {
 			return err
 		}
 		for _, network := range projectNetworks(attached) {
