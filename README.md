@@ -235,7 +235,9 @@ The app connects on the Docker network. The hostname is `postgres` and the port 
 
 ### Database Backup and Restore
 
-`backup.sh` dumps `minirail-postgres` and every app whose image is a Postgres image (its environment sets `PGDATA`). Each one becomes `<container>-<timestamp>.sql.gz`. If one cannot be dumped, a stopped one included, the others are still saved, the script exits with an error, and old backups are kept.
+`backup.sh` dumps `minirail-postgres` and every app whose image is a Postgres image (its environment sets `PGDATA`). The files are `postgres-<timestamp>.sql.gz` and `<app>-<type>-<timestamp>.sql.gz`. The platform's own archives are saved before any app's dump starts. If a database cannot be dumped, a stopped one included, the others are still saved, the script exits with an error, and the old dumps of that database are kept.
+
+Each dump may take 30 minutes (`BACKUP_DUMP_TIMEOUT`), and an app's dump may be 2048 MB compressed (`BACKUP_APP_DUMP_MAX_MB`). Change them in `/etc/minirail/backup.env`. The nightly service stops after 6 hours in total.
 
 To restore, stop the apps that use the database, then on the VPS:
 

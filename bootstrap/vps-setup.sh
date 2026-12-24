@@ -567,6 +567,8 @@ Group=${MINIRAIL_USER}
 SupplementaryGroups=docker
 EnvironmentFile=-${MINIRAIL_BACKUP_CONFIG}
 ExecStart=/opt/minirail/bin/backup.sh
+# Room for 11 databases that each run into the 30m limit of backup.sh.
+TimeoutStartSec=6h
 EOF
     cat > /etc/systemd/system/minirail-backup.timer <<EOF
 [Unit]
