@@ -129,5 +129,7 @@ func run() error {
 		return err
 	}
 
+	log.Printf("Shutting down after the running container restarts")
+	server.FinishRestarts()
 	return nil
 }
