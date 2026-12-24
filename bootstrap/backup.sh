@@ -15,6 +15,7 @@ BACKUP_AGE_RECIPIENT="${BACKUP_AGE_RECIPIENT:-}"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 # Plaintext is written here, a sibling of BACKUP_DIR, so a sync of BACKUP_DIR never sees it.
 STAGING_DIR=""
+FAILED_DUMPS=""
 
 main() {
     require_encryption_for_sync
@@ -31,12 +32,19 @@ main() {
     backup_env
     backup_app_data
     publish_archives
-    cleanup_old_backups
-    
+    if [[ -z "$FAILED_DUMPS" ]]; then
+        cleanup_old_backups
+    fi
+
     if [[ -n "$BACKUP_SYNC_COMMAND" ]]; then
         sync_to_remote
     fi
-    
+
+    if [[ -n "$FAILED_DUMPS" ]]; then
+        echo "❌ Backup incomplete, no dump of:$FAILED_DUMPS. Old backups are kept until this is fixed." >&2
+        exit 1
+    fi
+
     echo "✅ Backup complete: $TIMESTAMP"
 }
 
@@ -65,13 +73,34 @@ publish_archives() {
 
 backup_postgres() {
     echo "📦 Backing up PostgreSQL..."
-    
-    local backup_file="$STAGING_DIR/postgres-$TIMESTAMP.sql.gz"
-    
-    docker exec minirail-postgres pg_dumpall -U postgres | gzip > "$backup_file"
-    
-    local size=$(du -h "$backup_file" | cut -f1)
-    echo "   PostgreSQL backup: $size → $backup_file"
+
+    local app_containers container image_env backup_file
+    app_containers="$(docker ps -a --filter label=minirail.managed=true --format '{{.Names}}')"
+    for container in minirail-postgres $app_containers; do
+        if [[ "$container" != minirail-postgres ]]; then
+            [[ "$container" != *-pending ]] || continue # left by an interrupted deploy, never started
+            if ! image_env="$(image_env_of "$container")"; then
+                FAILED_DUMPS+=" $container"
+                continue
+            fi
+            grep -q '^PGDATA=' <<<"$image_env" || continue
+        fi
+
+        backup_file="$STAGING_DIR/$container-$TIMESTAMP.sql.gz"
+        if docker exec "$container" sh -c 'pg_dumpall --clean --if-exists -U "${POSTGRES_USER:-postgres}"' | gzip > "$backup_file"; then
+            echo "   $container: $(du -h "$backup_file" | cut -f1)"
+        else
+            rm -f "$backup_file"
+            FAILED_DUMPS+=" $container"
+            echo "❌ $container was not backed up. Is it running?" >&2
+        fi
+    done
+}
+
+image_env_of() {
+    local image_id
+    image_id="$(docker inspect -f '{{.Image}}' "$1")" || return
+    docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$image_id"
 }
 
 backup_caddy_data() {

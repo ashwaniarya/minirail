@@ -507,6 +507,7 @@ install_binary() {
     )
     install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$built" /opt/minirail/bin/minirail
     install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$SCRIPT_DIR/backup.sh" /opt/minirail/bin/backup.sh
+    install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$SCRIPT_DIR/restore.sh" /opt/minirail/bin/restore.sh
     rm -f "$built"
 }
 

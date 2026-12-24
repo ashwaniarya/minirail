@@ -233,6 +233,21 @@ In app detail page:
 
 The app connects on the Docker network. The hostname is `postgres` and the port is `5432`, including when the host itself uses `127.0.0.1` and a different published port. Attaching Postgres restarts a deployed container so the new URL is in its environment. A non-loopback admin URL (an external database) is left as-is.
 
+### Database Backup and Restore
+
+`backup.sh` dumps `minirail-postgres` and every app whose image is a Postgres image (its environment sets `PGDATA`). Each one becomes `<container>-<timestamp>.sql.gz`. If one cannot be dumped, a stopped one included, the others are still saved, the script exits with an error, and old backups are kept.
+
+To restore, stop the apps that use the database, then on the VPS:
+
+```bash
+/opt/minirail/bin/restore.sh <container> <dump.sql.gz>
+
+# Encrypted dump
+BACKUP_AGE_IDENTITY=/path/to/age-key.txt /opt/minirail/bin/restore.sh <container> <dump.sql.gz.age>
+```
+
+It refuses a server that already has tables. `--force` replaces the databases that are in the dump. Roles and passwords become the ones in the dump.
+
 ### GitHub Webhook (Auto-deploy on push)
 
 In your GitHub repo:

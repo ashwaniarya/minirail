@@ -271,7 +271,7 @@ A: Not supported in VPS version. This is a single-node deployment.
 A: No. For horizontal scaling, stay on K8s or consider managed PaaS.
 
 **Q: What if my VPS goes down?**  
-A: Restore from nightly backup on a new VPS. Automate with infrastructure-as-code if needed.
+A: Restore from nightly backup on a new VPS (`bootstrap/restore.sh` loads the databases). Automate with infrastructure-as-code if needed.
 
 **Q: Can I use external Postgres?**  
 A: Yes, set `PG_ADMIN_URL` to external Postgres connection string.
