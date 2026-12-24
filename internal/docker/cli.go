@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"minirail/internal/apps"
 	"minirail/internal/pg"
@@ -33,6 +34,9 @@ const (
 	DefaultMemoryLimit  = "512m"
 	minMemoryLimitBytes = 64 << 20
 	pidsLimit           = "512"
+	// StopTimeout is how long an app may take to shut down before it is killed.
+	// Docker's own 10 seconds can cut off a database that is writing its last checkpoint.
+	StopTimeout = 60 * time.Second
 )
 
 var (
@@ -328,7 +332,11 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 		"--filter", fmt.Sprintf("label=%s=%s", LabelApp, app.Name),
 		"--format", "{{.Networks}}",
 	)
-	runDocker(ctx, "rm", "-f", containerName) // absent on first deploy
+	// From here the app is down until the start below, so neither the caller's
+	// shorter deadline nor a closed browser tab may interrupt the swap.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), StopTimeout+30*time.Second)
+	defer cancel()
+	c.RemoveContainer(ctx, containerName) // absent on first deploy
 	if _, err := runDocker(ctx, "rename", pendingName, containerName); err != nil {
 		return "", err
 	}
@@ -343,8 +351,9 @@ func (c *CLI) CreateContainer(ctx context.Context, app apps.App, imageRef, deplo
 	return containerID, nil
 }
 
-// RemoveContainer stops and removes a container.
+// RemoveContainer lets a container shut down cleanly, then removes it.
 func (c *CLI) RemoveContainer(ctx context.Context, containerID string) error {
+	runDocker(ctx, "stop", "-t", strconv.Itoa(int(StopTimeout.Seconds())), containerID) // rm -f below reports what matters
 	_, err := runDocker(ctx, "rm", "-f", containerID)
 	return err
 }

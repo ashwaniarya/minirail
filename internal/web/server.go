@@ -988,7 +988,7 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlock()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), docker.StopTimeout+30*time.Second)
 	defer cancel()
 
 	if err := s.DockerCLI.DeleteAllAppContainers(ctx, name); err != nil {
