@@ -507,6 +507,7 @@ install_binary() {
     )
     install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$built" /opt/minirail/bin/minirail
     install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$SCRIPT_DIR/backup.sh" /opt/minirail/bin/backup.sh
+    install -o "$MINIRAIL_USER" -g "$MINIRAIL_USER" -m 0755 "$SCRIPT_DIR/restore.sh" /opt/minirail/bin/restore.sh
     rm -f "$built"
 }
 
@@ -566,6 +567,8 @@ Group=${MINIRAIL_USER}
 SupplementaryGroups=docker
 EnvironmentFile=-${MINIRAIL_BACKUP_CONFIG}
 ExecStart=/opt/minirail/bin/backup.sh
+# Room for 11 databases and 2 syncs that each run into their limit in backup.sh (30m, 1h).
+TimeoutStartSec=8h
 EOF
     cat > /etc/systemd/system/minirail-backup.timer <<EOF
 [Unit]
