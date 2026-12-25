@@ -35,7 +35,10 @@ const (
 	pidsLimit           = "512"
 )
 
-var memoryLimitPattern = regexp.MustCompile(`^([1-9][0-9]*)([kmgKMG])$`)
+var (
+	memoryLimitPattern  = regexp.MustCompile(`^([1-9][0-9]*)([kmgKMG])$`)
+	pulledDigestPattern = regexp.MustCompile(`(?m)^Digest: (sha256:[0-9a-f]{64})\s*$`)
+)
 
 // ValidateMemoryLimit accepts an empty value (default) or digits plus k, m or g, at least 64m.
 func ValidateMemoryLimit(limit string) error {
@@ -585,29 +588,34 @@ func ParseImageSHA(imageRef string) string {
 	return parts[len(parts)-1]
 }
 
-// PullImage pulls a Docker image.
-func (c *CLI) PullImage(ctx context.Context, imageRef string) error {
-	var cmd *exec.Cmd
-
-	// Login if credentials provided
-	if c.RegistryUser != "" && c.RegistryPass != "" {
+// PullImage pulls a Docker image and returns the digest it resolved to.
+func (c *CLI) PullImage(ctx context.Context, imageRef string) (string, error) {
+	// A public image must not depend on the private registry being up.
+	if c.RegistryUser != "" && c.RegistryPass != "" && strings.HasPrefix(imageRef, c.Registry+"/") {
 		loginCmd := exec.CommandContext(ctx, "docker", "login", "-u", c.RegistryUser, "--password-stdin", c.Registry)
 		loginCmd.Stdin = bytes.NewReader([]byte(c.RegistryPass))
 		if output, err := loginCmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("docker login: %w: %s", err, output)
+			return "", fmt.Errorf("docker login: %w: %s", err, output)
 		}
 	}
 
-	cmd = exec.CommandContext(ctx, "docker", "pull", imageRef)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("docker pull: %w: %s", err, output)
+	output, err := runDocker(ctx, "pull", imageRef)
+	if err != nil {
+		return "", err
 	}
-
-	return nil
+	match := pulledDigestPattern.FindStringSubmatch(output)
+	if match == nil {
+		return "", fmt.Errorf("docker pull %s reported no digest", imageRef)
+	}
+	return match[1], nil
 }
 
 // PruneAppImages removes the app's images except the newly deployed one and the previous one.
+// shortcut: pulled images are never pruned because another app may share them; prune them if they fill the disk
 func (c *CLI) PruneAppImages(ctx context.Context, app apps.App, imageRef, previousSHA string) error {
+	if app.Image != "" {
+		return nil
+	}
 	if err := app.Validate(); err != nil {
 		return err
 	}

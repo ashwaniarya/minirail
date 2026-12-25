@@ -336,6 +336,32 @@ func TestStaleImageRefsKeepsCurrentAndPrevious(t *testing.T) {
 	}
 }
 
+func TestPullImageReturnsTheDigest(t *testing.T) {
+	original := dockerExec
+	t.Cleanup(func() { dockerExec = original })
+	digest := "sha256:" + strings.Repeat("a", 64)
+	output := "17: Pulling from library/postgres\nDigest: " + digest + "\nStatus: Image is up to date for postgres:17\n"
+	dockerExec = func(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+		if got := strings.Join(args, " "); got != "pull postgres:17" {
+			t.Errorf("docker %s", got)
+		}
+		return []byte(output), nil
+	}
+	// With no docker on PATH, a login to the private registry would fail the pull.
+	t.Setenv("PATH", t.TempDir())
+	cli := &CLI{Registry: "ghcr.io/acme", RegistryUser: "user", RegistryPass: "pass"}
+
+	got, err := cli.PullImage(context.Background(), "postgres:17")
+	if err != nil || got != digest {
+		t.Fatalf("got %q, %v", got, err)
+	}
+
+	output = "Status: Downloaded newer image for postgres:17\n"
+	if got, err := cli.PullImage(context.Background(), "postgres:17"); err == nil {
+		t.Fatalf("a pull without a digest returned %q", got)
+	}
+}
+
 func recordDocker(t *testing.T, failCreate bool) *[]string {
 	t.Helper()
 	var calls []string

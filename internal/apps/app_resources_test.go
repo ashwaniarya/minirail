@@ -46,6 +46,38 @@ func TestParseVolumesAndNames(t *testing.T) {
 	}
 }
 
+func TestValidateImage(t *testing.T) {
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	base := App{Name: "db", Type: Worker, Port: 8080, Root: ".", Replicas: 1}
+	for _, good := range []string{"postgres", "postgres:17", "pgvector/pgvector:pg17", "ghcr.io/owner/my_app__x:v1.2-rc.1", "localhost:5000/x", "redis:8" + digest, "redis" + digest} {
+		base.Image = good
+		if err := base.Validate(); err != nil {
+			t.Errorf("image %q rejected: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"-v", "--privileged", "-v/x:1", "a b", "postgres:17 --privileged", "postgres:17\n", "Postgres:17", "a/../b", "/abs", "a//b", "x:", "x:-1", "x@sha256:abc", "https://docker.io/x", "$(id)", strings.Repeat("a", 256)} {
+		base.Image = bad
+		if err := base.Validate(); err == nil {
+			t.Errorf("image %q should be rejected", bad)
+		}
+	}
+}
+
+func TestValidateNeedsExactlyOneOfRepoAndImage(t *testing.T) {
+	base := App{Name: "x", Branch: "main", Type: Web, Port: 8080, Root: ".", Replicas: 1}
+	if err := base.Validate(); err == nil {
+		t.Error("an app with no repo and no image should be rejected")
+	}
+	base.Repo = "https://github.com/o/r"
+	if err := base.Validate(); err != nil {
+		t.Errorf("repo app rejected: %v", err)
+	}
+	base.Image = "postgres:17"
+	if err := base.Validate(); err == nil {
+		t.Error("an app with a repo and an image should be rejected")
+	}
+}
+
 func TestValidateProjectUsesAppNameRules(t *testing.T) {
 	base := App{Name: "x", Repo: "https://github.com/o/r", Branch: "main", Type: Web, Port: 8080, Root: ".", Replicas: 1}
 	for _, good := range []string{"", "shop", "angel-2"} {
