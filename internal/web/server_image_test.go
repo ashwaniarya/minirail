@@ -87,6 +87,15 @@ func postForm(handler http.HandlerFunc, appName, body string) *httptest.Response
 	return recorder
 }
 
+func waitUntil(t *testing.T, event string, happened func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !happened(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", event)
+		}
+	}
+}
+
 func TestImageAppDeployPullsAndPinsTheDigest(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
 	server, app, takeDockerCalls := imageAppServer(t, "echo 'Digest: "+digest+"'")
@@ -273,17 +282,9 @@ func TestPageShowsTheCurrentVolumesWhenTheDeployEnds(t *testing.T) {
 	pullMayEnd := filepath.Join(t.TempDir(), "pull-may-end")
 	server, _, takeDockerCalls := imageAppServer(t,
 		"while [ ! -e '"+pullMayEnd+"' ]; do :; done; echo 'Digest: sha256:"+strings.Repeat("a", 64)+"'")
-	waitUntil := func(event string, happened func() bool) {
-		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); !happened(); time.Sleep(5 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", event)
-			}
-		}
-	}
 
 	postForm(server.deployHandler, "db", "")
-	waitUntil("the pull", func() bool { return strings.Contains(takeDockerCalls(), "pull ") })
+	waitUntil(t, "the pull", func() bool { return strings.Contains(takeDockerCalls(), "pull ") })
 	during := openPage(t, server, "db", "/apps/db")
 	if during.Header().Get("Refresh") == "" || !strings.Contains(during.Body.String(), "<fieldset disabled>") {
 		t.Errorf("page during the pull must reload and lock its forms: %v %s", during.Header(), during.Body)
@@ -292,11 +293,55 @@ func TestPageShowsTheCurrentVolumesWhenTheDeployEnds(t *testing.T) {
 	if err := os.WriteFile(pullMayEnd, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil("the deploy", func() bool { return !server.appLocks.isHeld("db") })
+	waitUntil(t, "the deploy", func() bool { return !server.appLocks.isHeld("db") })
 	after := openPage(t, server, "db", "/apps/db")
 	if after.Header().Get("Refresh") != "" || strings.Contains(after.Body.String(), "<fieldset disabled>") ||
 		!strings.Contains(after.Body.String(), `value="var-lib-postgresql-data:/var/lib/postgresql/data"`) {
 		t.Errorf("page after the deploy must show the volume and stop reloading: %v %s", after.Header(), after.Body)
+	}
+}
+
+func TestShutdownWaitsForARunningContainerRestart(t *testing.T) {
+	stopMayEnd := filepath.Join(t.TempDir(), "stop-may-end")
+	digest := "sha256:" + strings.Repeat("a", 64)
+	server, _, takeDockerCalls := imageAppServer(t,
+		"echo 'Digest: "+digest+"' ;;\nstop*) while [ ! -e '"+stopMayEnd+"' ]; do :; done")
+
+	postForm(server.deployHandler, "db", "")
+	waitUntil(t, "the stop", func() bool { return strings.Contains(takeDockerCalls(), "stop ") })
+	finished := make(chan struct{})
+	go func() {
+		server.FinishRestarts()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		t.Error("minirail may not exit while the app is down")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if err := os.WriteFile(stopMayEnd, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the shutdown", func() bool {
+		select {
+		case <-finished:
+			return true
+		default:
+			return false
+		}
+	})
+	if calls := takeDockerCalls(); !strings.Contains(calls, "start minirail-db-worker") {
+		t.Errorf("the app must run again before minirail exits, docker calls:\n%s", calls)
+	}
+	if deployed, _ := server.Store.GetApp("db"); deployed.DeployedSHA != digest {
+		t.Errorf("DeployedSHA = %q at exit, want the digest", deployed.DeployedSHA)
+	}
+
+	go postForm(server.saveEnvHandler, "db", "env=A%3D1")
+	time.Sleep(200 * time.Millisecond)
+	if calls := takeDockerCalls(); strings.Contains(calls, "stop ") {
+		t.Errorf("no app may be stopped after the shutdown began, docker calls:\n%s", calls)
 	}
 }
 

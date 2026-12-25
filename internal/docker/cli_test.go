@@ -304,7 +304,7 @@ func TestRemoveContainerIdempotent(t *testing.T) {
 	ctx := context.Background()
 
 	// docker rm -f is idempotent - it doesn't fail if container doesn't exist
-	err = cli.RemoveContainer(ctx, "nonexistent-container")
+	err = cli.RemoveContainer(ctx, "nonexistent-container", apps.Web)
 	// This may or may not error depending on docker version, both are acceptable
 	if err != nil {
 		t.Logf("RemoveContainer for non-existent container: %v (acceptable)", err)
@@ -374,7 +374,7 @@ func recordDocker(t *testing.T, failCreate bool) *[]string {
 		if args[0] == "network" && args[1] == "inspect" {
 			return nil, nil
 		}
-		if args[0] == "create" || args[0] == "rm" || args[0] == "rename" || args[0] == "start" {
+		if slices.Contains([]string{"create", "stop", "rm", "rename", "start"}, args[0]) {
 			calls = append(calls, args[0])
 		}
 		return []byte("newid\n"), nil
@@ -397,7 +397,52 @@ func TestCreateContainerKeepsOldUntilNewIsCreated(t *testing.T) {
 	if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(*calls, " "); got != "rm create rm rename start" {
+	if got := strings.Join(*calls, " "); got != "rm create stop rm rename start" {
+		t.Fatalf("order = %s", got)
+	}
+}
+
+func TestLiveContainersGetTimeToStopBeforeRemoval(t *testing.T) {
+	for appType, seconds := range map[apps.Type]string{apps.Web: "10", apps.Worker: "60", apps.Cron: "60"} {
+		calls := fakeDocker(t, func(args string) string {
+			if strings.Contains(args, "label=minirail.app=db") && strings.Contains(args, LabelType) {
+				return "c1\tminirail-net-db\t" + string(appType)
+			}
+			return ""
+		})
+		app := apps.App{Name: "db", Type: appType}
+		if _, err := (&CLI{}).CreateContainer(context.Background(), app, "img", "sha", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&CLI{}).DeleteAllAppContainers(context.Background(), "db"); err != nil {
+			t.Fatal(err)
+		}
+		for _, container := range []string{"minirail-db-" + string(appType), "c1"} {
+			stop := slices.Index(*calls, "stop -t "+seconds+" "+container)
+			if stop < 0 || slices.Index(*calls, "rm -f "+container) < stop {
+				t.Errorf("%s must be stopped with -t %s before rm -f, calls: %q", container, seconds, *calls)
+			}
+		}
+	}
+}
+
+func TestSwapFinishesAfterTheCallerGivesUp(t *testing.T) {
+	calls := recordDocker(t, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	answer := dockerExec
+	dockerExec = func(callCtx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+		if args[0] == "stop" {
+			cancel()
+		}
+		if err := callCtx.Err(); err != nil {
+			return nil, err
+		}
+		return answer(callCtx, extraEnv, args...)
+	}
+	if _, err := (&CLI{}).CreateContainer(ctx, apps.App{Name: "shop", Type: apps.Web, Port: 8080}, "img", "sha", nil); err != nil {
+		t.Fatalf("the app is left down: %v", err)
+	}
+	if got := strings.Join(*calls, " "); got != "rm create stop rm rename start" {
 		t.Fatalf("order = %s", got)
 	}
 }
