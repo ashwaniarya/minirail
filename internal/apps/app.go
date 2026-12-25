@@ -68,6 +68,7 @@ var (
 	reservedNames = []string{"console", "www", "minirail"}
 	memoryPattern = regexp.MustCompile(`^[1-9][0-9]{0,5}[mg]$`)
 	volumePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,29}:/[A-Za-z0-9._/-]*$`)
+	nameGaps      = regexp.MustCompile(`[^a-z0-9]+`)
 	// imagePattern is [registry[:port]/]path[:tag][@digest] in Docker's own grammar.
 	imagePattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/)?` +
 		`[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*` +
@@ -201,6 +202,78 @@ func validateVolumes(volumes []string) error {
 // VolumeName is the Docker named volume behind one app volume.
 func VolumeName(appName, volumeName string) string {
 	return "minirail-" + appName + "-" + volumeName
+}
+
+// WithVolumesFor lists the app's volumes plus a named one for every container path that has none yet.
+func (a App) WithVolumesFor(containerPaths []string, existing []App) []string {
+	var paths []string
+	for _, volume := range a.Volumes {
+		_, mountPath, _ := strings.Cut(volume, ":")
+		paths = append(paths, path.Clean(mountPath))
+	}
+	for _, containerPath := range containerPaths {
+		containerPath = path.Clean(containerPath)
+		if slices.Contains(paths, containerPath) {
+			continue
+		}
+		paths = append(paths, containerPath)
+		a.Volumes = append(a.Volumes, a.freeVolumeName(containerPath, existing)+":"+containerPath)
+	}
+	return a.Volumes
+}
+
+// freeVolumeName turns /var/lib/data into var-lib-data, numbered when that name is taken.
+func (a App) freeVolumeName(containerPath string, existing []App) string {
+	const maxBaseLength = 26 // leaves room for a number within the 30 characters of volumePattern
+	base := strings.TrimLeft(nameGaps.ReplaceAllString(strings.ToLower(containerPath), "-"), "-0123456789")
+	base = strings.TrimRight(base[:min(len(base), maxBaseLength)], "-")
+	if base == "" {
+		base = "data"
+	}
+	name := base
+	for number := 2; ; number++ {
+		dockerVolume := VolumeName(a.Name, name)
+		if !slices.Contains(a.dockerVolumes(), dockerVolume) && a.otherVolumeOwner(dockerVolume, existing) == "" {
+			return name
+		}
+		name = base + "-" + strconv.Itoa(number)
+	}
+}
+
+// CheckVolumesFree rejects a new volume that another app already uses. Names are joined with
+// dashes, so app shop with volume db-data and app shop-db with volume data mean the same one.
+// A clash that is already stored passes, or its apps could no longer be edited or deployed.
+func (a App) CheckVolumesFree(existing []App) error {
+	var stored []string
+	for _, other := range existing {
+		if other.Name == a.Name {
+			stored = other.dockerVolumes()
+		}
+	}
+	for index, dockerVolume := range a.dockerVolumes() {
+		if owner := a.otherVolumeOwner(dockerVolume, existing); owner != "" && !slices.Contains(stored, dockerVolume) {
+			return fmt.Errorf("volume %q would share its data with app %s, choose another volume name", a.Volumes[index], owner)
+		}
+	}
+	return nil
+}
+
+func (a App) otherVolumeOwner(dockerVolume string, existing []App) string {
+	for _, other := range existing {
+		if other.Name != a.Name && slices.Contains(other.dockerVolumes(), dockerVolume) {
+			return other.Name
+		}
+	}
+	return ""
+}
+
+func (a App) dockerVolumes() []string {
+	var names []string
+	for _, volume := range a.Volumes {
+		name, _, _ := strings.Cut(volume, ":")
+		names = append(names, VolumeName(a.Name, name))
+	}
+	return names
 }
 
 // ParseVolumes splits a comma or newline separated list of name:/path entries.
