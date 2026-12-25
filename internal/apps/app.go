@@ -206,11 +206,7 @@ func VolumeName(appName, volumeName string) string {
 
 // WithVolumesFor lists the app's volumes plus a named one for every container path that has none yet.
 func (a App) WithVolumesFor(containerPaths []string, existing []App) []string {
-	var paths []string
-	for _, volume := range a.Volumes {
-		_, mountPath, _ := strings.Cut(volume, ":")
-		paths = append(paths, path.Clean(mountPath))
-	}
+	paths := mountPaths(a.Volumes)
 	for _, containerPath := range containerPaths {
 		containerPath = path.Clean(containerPath)
 		if slices.Contains(paths, containerPath) {
@@ -220,6 +216,27 @@ func (a App) WithVolumesFor(containerPaths []string, existing []App) []string {
 		a.Volumes = append(a.Volumes, a.freeVolumeName(containerPath, existing)+":"+containerPath)
 	}
 	return a.Volumes
+}
+
+// WithSavedVolumesFor puts back the saved volume of every container path the app's list now leaves out.
+func (a App) WithSavedVolumesFor(containerPaths, saved []string) []string {
+	paths := mountPaths(a.Volumes)
+	for index, savedPath := range mountPaths(saved) {
+		isDeclared := slices.ContainsFunc(containerPaths, func(declared string) bool { return path.Clean(declared) == savedPath })
+		if isDeclared && !slices.Contains(paths, savedPath) {
+			a.Volumes = append(a.Volumes, saved[index])
+		}
+	}
+	return a.Volumes
+}
+
+func mountPaths(volumes []string) []string {
+	var paths []string
+	for _, volume := range volumes {
+		_, mountPath, _ := strings.Cut(volume, ":")
+		paths = append(paths, path.Clean(mountPath))
+	}
+	return paths
 }
 
 // freeVolumeName turns /var/lib/data into var-lib-data, numbered when that name is taken.
