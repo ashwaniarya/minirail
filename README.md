@@ -208,6 +208,8 @@ Your app repo must have:
    - **Root**: path to directory with Dockerfile (`.` for repo root)
    - **Type**: `web`
    - **Port**: port your app listens on (e.g. `8080`, `3000`)
+   - **Image**: a ready-made image such as `postgres:17`, instead of Repo and Branch. Each deploy pulls it again
+   - **Project** (optional): apps with the same project reach each other on a private network
 5. Click "Create"
 6. Click "Deploy" to build and start
 

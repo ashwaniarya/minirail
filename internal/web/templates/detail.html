@@ -1,8 +1,8 @@
 {{define "content"}}
 <h1>{{.App.Name}}</h1>
-<p>{{.App.Type}} · {{.App.Repo}} @ {{.App.Branch}} · root {{.App.Root}}{{if .URL}} · <a href="{{.URL}}">{{.URL}}</a>{{end}}{{range .App.Hosts}} · <a href="https://{{.}}">{{.}}</a>{{end}}</p>
+<p>{{.App.Type}} · {{if .App.Image}}{{.App.Image}}{{else}}{{.App.Repo}} @ {{.App.Branch}} · root {{.App.Root}}{{end}}{{if .URL}} · <a href="{{.URL}}">{{.URL}}</a>{{end}}{{range .App.Hosts}} · <a href="https://{{.}}">{{.}}</a>{{end}}</p>
 <p>Deployed: {{if .App.DeployedSHA}}{{short .App.DeployedSHA}}{{else}}not yet{{end}}</p>
-<form class="inline" method="post" action="/apps/{{.App.Name}}/deploy"><button>Deploy branch head</button></form>
+<form class="inline" method="post" action="/apps/{{.App.Name}}/deploy"><button>{{if .App.Image}}Pull and deploy{{else}}Deploy branch head{{end}}</button></form>
 {{if eq .App.Type "cron"}}<form class="inline" method="post" action="/apps/{{.App.Name}}/run"><button>Run now</button></form>{{end}}
 
 {{if eq .App.Type "web"}}<h2>Hostnames</h2>
@@ -66,8 +66,8 @@ document.querySelectorAll("form[data-confirm]").forEach((form) => form.addEventL
 }));
 </script>
 
-<h2>Auto-deploy</h2>
-<p>In GitHub: Settings → Webhooks → Add webhook. Payload URL <code>{{.WebhookURL}}</code>, content type <code>application/json</code>, secret = <code>WEBHOOK_SECRET</code> from your <code>.env</code> file, event: push.</p>
+{{if not .App.Image}}<h2>Auto-deploy</h2>
+<p>In GitHub: Settings → Webhooks → Add webhook. Payload URL <code>{{.WebhookURL}}</code>, content type <code>application/json</code>, secret = <code>WEBHOOK_SECRET</code> from your <code>.env</code> file, event: push.</p>{{end}}
 
 <h2>Delete</h2>
 <form method="post" action="/apps/{{.App.Name}}/delete" data-confirm="Delete {{.App.Name}}? The database is kept.">

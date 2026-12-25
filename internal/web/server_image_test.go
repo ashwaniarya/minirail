@@ -112,6 +112,61 @@ func TestImageAppDeployPullsAndPinsTheDigest(t *testing.T) {
 	}
 }
 
+func TestCreateFormMakesAnImageAppInAProject(t *testing.T) {
+	store, err := storage.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	server := &Server{Store: store, Builder: &build.Builder{}, DockerCLI: &docker.CLI{}, Config: apps.Config{Domain: "example.com"}}
+
+	form := httptest.NewRecorder()
+	server.newForm(form, httptest.NewRequest("GET", "/apps/new", nil))
+	for _, field := range []string{`name="image"`, `name="project"`} {
+		if !strings.Contains(form.Body.String(), field) {
+			t.Errorf("create form has no %s", field)
+		}
+	}
+	if strings.Count(form.Body.String(), " required>") != 1 {
+		t.Error("only the name may be required, an image app has no repo")
+	}
+
+	create := func(body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest("POST", "/apps/new", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		recorder := httptest.NewRecorder()
+		server.create(recorder, request)
+		return recorder
+	}
+	if response := create("name=db&repo=&branch=&root=&type=worker&image=+postgres:17+&project=+shop+"); response.Code != http.StatusSeeOther {
+		t.Fatalf("image app: status %d: %s", response.Code, response.Body)
+	}
+	app, err := store.GetApp("db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.Image != "postgres:17" || app.Project != "shop" || app.Repo != "" {
+		t.Errorf("stored image %q, project %q, repo %q", app.Image, app.Project, app.Repo)
+	}
+	for _, body := range []string{
+		"name=bad&type=worker",
+		"name=bad&type=worker&image=--privileged",
+		"name=bad&type=worker&image=postgres:17&repo=https://github.com/o/r&branch=main",
+	} {
+		if response := create(body); response.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", body, response.Code)
+		}
+	}
+
+	page := detailPage(t, server, "db")
+	if !strings.Contains(page, "worker · postgres:17") || !strings.Contains(page, "Pull and deploy") {
+		t.Errorf("detail page does not describe the image app: %s", page)
+	}
+	if strings.Contains(page, "Auto-deploy") {
+		t.Error("an image app has no repo to auto-deploy from")
+	}
+}
+
 func TestImageAppKeepsTheDataOfDeclaredVolumes(t *testing.T) {
 	server, app, takeDockerCalls := imageAppServer(t, "echo 'Digest: sha256:"+strings.Repeat("a", 64)+"'")
 	const volume = "var-lib-postgresql-data:/var/lib/postgresql/data"
